@@ -45,9 +45,10 @@ All'avvio lo streaming prima partiva in ritardo e a scatti; le cause erano tre e
 
 | Causa | Fix |
 |---|---|
+| **Decodifica video in software** (default KSPlayer: `asynchronousDecompression = false` → `FFmpegDecode` al posto di `VideoToolboxDecode`) → ~14 fps e centinaia di frame droppati, audio liscio | `asynchronousDecompression = true` + `hardwareDecode = true` → decodifica **hardware VideoToolbox** |
 | Attesa del buffer iniziale pieno prima di partire | `isSecondOpen = true` → parte con i primi frame decodificati |
 | Cambio qualità automatico (ABR) durante la riproduzione → micro-stalli | `videoAdaptable = false` (la qualità si cambia a mano dal menu ⚙) |
-| Selezione iniziale della qualità massima (4K sul demo!) | override di `wantedVideo` → parte da ≤ 2,5 Mbps |
+| Selezione iniziale della qualità massima (4K sul demo!) | override di `wantedVideo`: parte da ≤ 2,5 Mbps **preferendo H.264**, con fallback sicuro se il bitrate non è noto |
 | Sottotitoli embedded attivati in automatico (carico extra) | `autoSelectEmbedSubtitle = false` |
 
 ## Struttura del repo

@@ -62,21 +62,36 @@ struct PlayRequest: Identifiable {
 // MARK: - Opzioni di riproduzione "tuned"
 
 /// KSOptions con selezione iniziale della traccia video sotto controllo:
-/// parte da una qualità ragionevole (≤ maxInitialVideoBitrate) invece che
-/// dalla massima disponibile. Sullo stream demo esiste il 4K (5 Mbps) e senza
-/// questo filtro la partenza era lenta e a scatti.
+/// parte da una qualità ragionevole invece che dalla massima disponibile,
+/// preferendo codec H.264 (decodifica più economica). Se il bitrate non è
+/// noto (`variant_bitrate` assente), non si fida dell'ordinamento: sceglie
+/// la prima traccia H.264, fallback alla prima video (comportamento "auto").
 /// Il valore ritornato è l'indice nell'array `tracks` (vedi MEPlayerItem.wantedVideo).
 final class PlaybackOptions: KSOptions {
     var maxInitialVideoBitrate: Int64 = 2_500_000
 
     override func wantedVideo(tracks: [MediaPlayerTrack]) -> Int? {
         guard !tracks.isEmpty else { return nil }
-        let ordered = tracks.indices.sorted { tracks[$0].bitRate < tracks[$1].bitRate }
-        // migliore traccia entro la soglia; se nessuna lo è, la più leggera
-        if let best = ordered.last(where: { tracks[$0].bitRate <= maxInitialVideoBitrate }) {
+
+        func codecName(_ track: MediaPlayerTrack) -> String {
+            (track as? FFmpegAssetTrack)?.codecName ?? track.name
+        }
+        func isH264(_ track: MediaPlayerTrack) -> Bool {
+            let c = codecName(track).lowercased()
+            return c.contains("h264") || c.contains("avc")
+        }
+
+        // 1) miglior traccia H.264 entro la soglia di bitrate
+        let h264Capped = tracks.indices.filter { isH264(tracks[$0]) && tracks[$0].bitRate <= maxInitialVideoBitrate }
+        if let best = h264Capped.max(by: { tracks[$0].bitRate < tracks[$1].bitRate }) {
             return best
         }
-        return ordered.first
+        // 2) altrimenti la prima traccia H.264 disponibile
+        if let first = tracks.indices.first(where: { isH264(tracks[$0]) }) {
+            return first
+        }
+        // 3) fallback: la prima traccia video (comportamento auto di KSPlayer)
+        return tracks.indices.first
     }
 }
 
@@ -228,12 +243,20 @@ struct PlayerScreen: View {
         // videoAdaptable: nessun cambio qualità automatico durante la
         //   riproduzione (lo switch di Representation causava gli scatti).
         // wantedVideo (PlaybackOptions): parte da qualità ≤ 2.5 Mbps,
-        //   non più dal 4K dello stream demo.
+        //   preferendo H.264, non più dal 4K dello stream demo.
         // autoSelectEmbedSubtitle: niente sottotitoli embed auto (meno carico).
+        // ─── IL FIX DECISIVO per gli scatti ───
+        // asynchronousDecompression + hardwareDecode: attivano VideoToolboxDecode,
+        //   cioè la decodifica HARDWARE VideoToolbox. Nel default di KSPlayer
+        //   (asynchronousDecompression = false) il video viene decodificato in
+        //   SOFTWARE da FFmpegDecode → 14 fps e centinaia di frame droppati,
+        //   mentre l'audio (pipeline separata) resta fluido.
         options.isSecondOpen = true
         options.videoAdaptable = false
         options.autoSelectEmbedSubtitle = false
         options.preferredForwardBufferDuration = 5
+        options.asynchronousDecompression = true
+        options.hardwareDecode = true
 
         return KSVideoPlayerView(coordinator: coordinator, url: url, options: options, title: "DASH ClearKey")
     }
