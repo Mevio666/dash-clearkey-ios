@@ -204,17 +204,28 @@ struct ContentView: View {
 struct PlayerScreen: View {
     let request: PlayRequest
 
-    /// Coordinator esterno: ci permette di pilotare seek/skip/reload
-    /// dalla barra di controllo custom qui sotto.
+    /// Coordinator esterno: pilota skip/reload dalla barra transport qui sotto.
+    /// Lo scrubbing/seek resta ai controlli integrati di KSVideoPlayerView.
     @StateObject private var coordinator = KSVideoPlayer.Coordinator()
 
     var body: some View {
         VStack(spacing: 0) {
+            // ─── UNICA timebar = i controlli integrati di KSVideoPlayerView ───
+            // VideoTimeShowView mostra la barra di seek + tempo SOLO quando lo
+            // stream è seekable, altrimenti la scritta "Live Streaming":
+            //   player.seekable == true  → slider di scrubbing attivo
+            //                               (VOD, oppure LIVE con finestra di
+            //                                timeshift/DVR nel manifest)
+            //   player.seekable == false → "Live Streaming" (live puro, no DVR)
+            // Così la barra si abilita in automatico se il manifest live supporta
+            // il timeshift, senza euristiche nostre. Appare toccando il video.
             playerView(url: request.url, keyHex: request.keyHex)
                 .frame(maxWidth: .infinity)
                 .frame(maxHeight: .infinity)
 
-            PlaybackBar(coordinator: coordinator)
+            // Barra transport minima: NON è una timebar (niente slider né tempo),
+            // tiene solo ±10s e «Ricarica» — utile per gli stalli e per il live.
+            transportBar
                 .padding(.horizontal, 16)
                 .padding(.top, 10)
                 .padding(.bottom, 8)
@@ -226,6 +237,41 @@ struct PlayerScreen: View {
         }
         .background(Color.black)
         .preferredColorScheme(.dark)
+    }
+
+    private var transportBar: some View {
+        HStack(spacing: 22) {
+            Button {
+                coordinator.skip(interval: -10)
+            } label: {
+                Image(systemName: "gobackward.10")
+                    .font(.system(size: 19, weight: .semibold))
+                    .foregroundStyle(.white)
+            }
+
+            Button {
+                coordinator.skip(interval: 10)
+            } label: {
+                Image(systemName: "goforward.10")
+                    .font(.system(size: 19, weight: .semibold))
+                    .foregroundStyle(.white)
+            }
+
+            Spacer()
+
+            Button {
+                // Riapre lo stream: per il live riparte dal bordo attuale,
+                // per gli stalli ripristina la riproduzione.
+                coordinator.playerLayer?.prepareToPlay()
+            } label: {
+                Label("Ricarica", systemImage: "arrow.clockwise")
+                    .font(.system(.footnote, design: .rounded).weight(.semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(Capsule().fill(Color.red.opacity(0.85)))
+            }
+        }
     }
 
     private func playerView(url: URL, keyHex: String) -> some View {
@@ -245,142 +291,36 @@ struct PlayerScreen: View {
         // wantedVideo (PlaybackOptions): parte da qualità ≤ 2.5 Mbps,
         //   preferendo H.264, non più dal 4K dello stream demo.
         // autoSelectEmbedSubtitle: niente sottotitoli embed auto (meno carico).
-        // ─── IL FIX DECISIVO per gli scatti ───
-        // asynchronousDecompression + hardwareDecode: attivano VideoToolboxDecode,
-        //   cioè la decodifica HARDWARE VideoToolbox. Nel default di KSPlayer
-        //   (asynchronousDecompression = false) il video viene decodificato in
-        //   SOFTWARE da FFmpegDecode → 14 fps e centinaia di frame droppati,
-        //   mentre l'audio (pipeline separata) resta fluido.
+        //
+        // ─── IL FIX DECISIVO per il video (fps bassi / frame droppati / loop) ───
+        // hardwareDecode = true  +  asynchronousDecompression = FALSE.
+        //
+        // Perché NON asynchronousDecompression=true (era la v3, causava il loop):
+        //   con quel flag a true, makeDecode instrada su VideoToolboxDecode, il
+        //   decoder VideoToolbox "fatto in casa" di KSPlayer che NON riordina i
+        //   frame — imposta frame.timestamp = packet.timestamp e si fida della
+        //   coda ordinata. Sui flussi DASH (segmenti .m4s con B-frame e PTS che
+        //   ripartono sui confini di segmento) i timestamp finiscono fuori ordine
+        //   → il video "si blocca / si ripete su un pezzo" oppure scatta. È lo
+        //   stesso motivo per cui KSPlayer tiene questo flag a false di default
+        //   ("some videos have wrong packet PTS order").
+        //
+        // Con asynchronousDecompression=false la decodifica passa da FFmpegDecode:
+        //   FFmpeg riordina correttamente i frame (B-frame / confini di segmento) e,
+        //   poiché hardwareDecode=true, in createContext aggancia l'hwaccel
+        //   VideoToolbox di FFmpeg (get_format → AV_PIX_FMT_VIDEOTOOLBOX) quando
+        //   disponibile, con fallback software pulito. Niente più loop, fps pieni.
+        //   Il crollo a 14 fps della v2 era la selezione traccia (4K/HEVC), non la
+        //   via software in sé: ora wantedVideo cappa a H.264 ≤2.5 Mbps (decode
+        //   leggero, multi-thread via decoderOptions["threads"]="auto").
         options.isSecondOpen = true
         options.videoAdaptable = false
         options.autoSelectEmbedSubtitle = false
         options.preferredForwardBufferDuration = 5
-        options.asynchronousDecompression = true
         options.hardwareDecode = true
+        options.asynchronousDecompression = false
 
         return KSVideoPlayerView(coordinator: coordinator, url: url, options: options, title: "DASH ClearKey")
-    }
-}
-
-// MARK: - Barra di controllo sempre visibile
-
-struct PlaybackBar: View {
-    let coordinator: KSVideoPlayer.Coordinator
-    @ObservedObject private var timeModel: ControllerTimeModel
-
-    @State private var isScrubbing = false
-    @State private var scrubPosition: Double = 0
-
-    init(coordinator: KSVideoPlayer.Coordinator) {
-        self.coordinator = coordinator
-        _timeModel = ObservedObject(wrappedValue: coordinator.timemodel)
-    }
-
-    /// totalTime == 1 è il valore iniziale (stream in apertura).
-    private var isLive: Bool {
-        timeModel.totalTime > 2 && timeModel.totalTime < 5
-    }
-
-    private var isPreparing: Bool {
-        timeModel.totalTime <= 2 && !isLive
-    }
-
-    var body: some View {
-        VStack(spacing: 8) {
-            if isLive {
-                HStack(spacing: 10) {
-                    Circle().fill(.red).frame(width: 8, height: 8)
-                    Text("LIVE")
-                        .font(.system(.callout, design: .rounded).weight(.bold))
-                        .foregroundStyle(.white)
-                    Spacer()
-                    Text("— / —")
-                        .font(.system(.caption, design: .monospaced))
-                        .foregroundStyle(.white.opacity(0.8))
-                }
-            } else if isPreparing {
-                HStack(spacing: 8) {
-                    ProgressView()
-                        .progressViewStyle(.circular)
-                        .tint(.white)
-                        .scaleEffect(0.7)
-                    Text("Apertura stream…")
-                        .font(.system(.caption, design: .monospaced))
-                        .foregroundStyle(.white.opacity(0.8))
-                    Spacer()
-                }
-            } else {
-                HStack(spacing: 12) {
-                    Text(formatTime(timeModel.currentTime))
-                        .font(.system(.caption, design: .monospaced))
-                        .foregroundStyle(.white)
-                        .frame(minWidth: 38, alignment: .leading)
-                    Slider(
-                        value: Binding(
-                            get: { isScrubbing ? scrubPosition : Double(timeModel.currentTime) },
-                            set: { newValue in
-                                isScrubbing = true
-                                scrubPosition = newValue
-                            }
-                        ),
-                        in: 0 ... Double(max(timeModel.totalTime, 1)),
-                        onEditingChanged: { editing in
-                            if !editing {
-                                let target = scrubPosition
-                                isScrubbing = false
-                                coordinator.seek(time: TimeInterval(target))
-                            }
-                        }
-                    )
-                    Text(formatTime(timeModel.totalTime))
-                        .font(.system(.caption, design: .monospaced))
-                        .foregroundStyle(.white.opacity(0.8))
-                        .frame(minWidth: 38, alignment: .trailing)
-                }
-            }
-
-            HStack(spacing: 22) {
-                Button {
-                    coordinator.skip(interval: -10)
-                } label: {
-                    Image(systemName: "gobackward.10")
-                        .font(.system(size: 19, weight: .semibold))
-                        .foregroundStyle(.white)
-                }
-
-                Button {
-                    coordinator.skip(interval: 10)
-                } label: {
-                    Image(systemName: "goforward.10")
-                        .font(.system(size: 19, weight: .semibold))
-                        .foregroundStyle(.white)
-                }
-
-                Spacer()
-
-                Button {
-                    // Riapre lo stream: per il live riparte dal bordo attuale,
-                    // per gli stalli ripristina la riproduzione da dove si era fermata.
-                    coordinator.playerLayer?.prepareToPlay()
-                } label: {
-                    Label("Ricarica", systemImage: "arrow.clockwise")
-                        .font(.system(.footnote, design: .rounded).weight(.semibold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(Capsule().fill(Color.red.opacity(0.85)))
-                }
-            }
-        }
-    }
-
-    private func formatTime(_ seconds: Int) -> String {
-        let s = max(0, seconds)
-        let h = s / 3600
-        let m = (s % 3600) / 60
-        let sec = s % 60
-        if h > 0 { return String(format: "%d:%02d:%02d", h, m, sec) }
-        return String(format: "%02d:%02d", m, sec)
     }
 }
 

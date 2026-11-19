@@ -17,11 +17,12 @@ Punto tecnico chiave: su iOS **non esiste via ufficiale** per ClearKey (Safari/E
 | App iOS (SwiftUI) con campi MPD/KID/Key + stream demo precaricato | ✅ funziona |
 | Pipeline ClearKey (demuxer DASH FFmpeg + `cenc_decryption_key`) | ✅ **validata end-to-end su PC** con ffmpeg locale: con chiave decodifica, senza chiave cascata di errori H.264 |
 | Build CI GitHub Actions → IPA non firmata → sideload Sideloadly | ✅ 3 build riuscite |
-| Barra seek fissa + ±10s + pulsante «Ricarica» stream | ✅ nella v3 |
-| Fix decodifica **hardware** VideoToolbox (v3, vedi §4) | ⚠️ **build riuscita, NON ancora verificata su dispositivo** — verificare Display FPS / Dropped Frames nel pannello ⚙ → info |
-| IPA corrente | `dist\DashClearKey-unsigned.ipa` (13,3 MB, 13:15, run `44520650368`) |
+| ±10s + pulsante «Ricarica» (barra transport minima, NON timebar) | ✅ nella v4 |
+| Timebar unica = controlli integrati di KSVideoPlayerView (auto timeshift via `seekable`) | ✅ nella v4 (vedi §4.4) |
+| Fix decodifica video **loop/scatti** (v4: FFmpegDecode + hwaccel VideoToolbox, `asynchronousDecompression=false`) | ⚠️ **da ricompilare e verificare su dispositivo** — Display FPS / Dropped Frames nel pannello ⚙ → info |
+| IPA corrente | `dist\DashClearKey-unsigned.ipa` (v3, superata da v4) |
 
-Cronologia run Actions: `44425465534` ❌ (bug path packaging) → `44426330889` ✅ (v1) → `44516302669` ✅ (v2, barra+tuning) → `44520650368` ✅ (v3, hw decode — in attesa di test).
+Cronologia run Actions: `44425465534` ❌ (bug path packaging) → `44426330889` ✅ (v1) → `44516302669` ✅ (v2, barra+tuning) → `44520650368` ✅ (v3, hw self-built → loop). **v4** (questo commit): torna a FFmpegDecode con hwaccel VideoToolbox + timebar singola — da buildare.
 
 ## 3. Architettura (il cuore)
 
@@ -47,14 +48,20 @@ SwiftUI (campi MPD/KID/Key)
 - `MEPlayerItemTrack.swift:300-316` — `makeDecode`: il ramo **hardware** richiede `asynchronousDecompression && hardwareDecode`, altrimenti decodifica **software** (`FFmpegDecode`)
 - `KSOptions.swift:64-68` — `userAgent` → `formatContextOptions["user_agent"]` (propaga a manifest **e** segmenti, via `ffio_copy_url_options`/`av_dict_copy` in dashdec)
 - `KSPlayerLayer.swift:488` — `prepareToPlay()` (usato dal pulsante «Ricarica»)
-- Statics default (`KSOptions.swift:458-476`): `preferredForwardBufferDuration=3`, `maxBufferDuration=30`, `isSecondOpen=false`, `hardwareDecode=true`, **`asynchronousDecompression=false`** ← il colpevole degli scatti video
+- Statics default (`KSOptions.swift`): `preferredForwardBufferDuration=3`, `maxBufferDuration=30`, `isSecondOpen=false`, `hardwareDecode=true`, `asynchronousDecompression=false` (commento del sorgente: non usa il decoder VT fatto in casa di default perché *"some videos have wrong packet PTS order"* — è il flag da **tenere a false**, vedi §4.4)
+- `MEPlayerItemTrack.swift` (`makeDecode`): usa `VideoToolboxDecode` **solo** se `mediaType==.video && asynchronousDecompression && hardwareDecode`; altrimenti `FFmpegDecode`. `VideoToolboxDecode` NON riordina i frame (`frame.timestamp = packet.timestamp`).
+- `AVFFmpegExtension.swift` (`AVCodecParameters.createContext`): se `codec_type==VIDEO && hardwareDecode` chiama `getFormat()` → `get_format` aggancia l'hwaccel VideoToolbox di FFmpeg (`AV_PIX_FMT_VIDEOTOOLBOX`, `hw_device_ctx`) con fallback software. Quindi **FFmpegDecode + hardwareDecode=true = decode hardware con riordino corretto**.
+- `KSVideoPlayerView.swift` (`VideoTimeShowView`): mostra slider+tempo se `playerLayer.player.seekable`, altrimenti `Text("Live Streaming")` → timeshift automatico senza codice nostro.
 
 ## 4. Cronologia debug (per non ripetere errori)
 
 1. **Run CI #1 fallita** — packaging: l'app con `-derivedDataPath build` sta in `build/Build/Products/Release-iphoneos/`, non in `build/Build/...`. Fix: `find build/Build/Products -name DashClearKey.app`.
 2. **v1: delay all'avvio + scatti** — cause: `isSecondOpen=false` (attende buffer pieno), `videoAdaptable` (ABR switching a riproduzione in corso), selezione qualità massima (partiva il 4K sul demo). Fix in `PlaybackOptions`.
 3. **v2: "video a scatti, audio ok"** — dati dall'utente (⚙ info: **Display FPS 14, ~200 dropped frames**, iPhone 12, sia demo che stream proprio) → **audio fluido ⇒ non rete** → causa trovata nel sorgente: default `asynchronousDecompression=false` → **decodifica video software** (`FFmpegDecode`) invece di `VideoToolboxDecode`. Fix v3: `asynchronousDecompression=true` + `hardwareDecode=true` + `wantedVideo` più sicuro (preferisce **H.264**, cap ≤2,5 Mbps, e se `variant_bitrate` manca non si fida dell'ordinamento → prima traccia video). **In attesa di verifica su dispositivo.**
-   - Se gli scatti persistono anche in v3, prossimi sospetti (in ordine): percorso render (MetalPlayView/display link), provare `syncDecodeVideo`, `videoDelay`, `videoPlayerType`. Il pannello ⚙ → info (Display FPS / Dropped Frames / Audio Video sync) è lo strumento di diagnosi.
+4. **v3: "video a bassi fps + drop OPPURE si loopa su un pezzo", audio ok** → la via `asynchronousDecompression=true` instrada su `VideoToolboxDecode` (decoder VT fatto in casa di KSPlayer) che **non riordina i frame**. Sui flussi DASH (B-frame + PTS che ripartono sui confini di segmento `.m4s`) i timestamp vanno fuori ordine → blocco/ripetizione di un pezzo o scatti. È esattamente il caso che il sorgente KSPlayer evita tenendo il flag a false di default.
+   - **Fix v4** in `PlaybackOptions`/`playerView`: `asynchronousDecompression = false` + `hardwareDecode = true`. La decodifica passa da `FFmpegDecode`, che riordina correttamente i frame **e** usa l'hwaccel VideoToolbox di FFmpeg (via `createContext`→`getFormat`) → niente loop, fps pieni. Il crollo a 14 fps della v2 era la selezione traccia (4K/HEVC) prima del cap: ora `wantedVideo` cappa a H.264 ≤2,5 Mbps (software fallback comunque leggero, `threads=auto`).
+   - **Timebar v4**: rimossa la `PlaybackBar` custom (era il duplicato: slider sotto + overlay KSPlayer sopra). Resta l'unica timebar integrata di `KSVideoPlayerView`, che mostra lo slider di seek solo se `player.seekable` (VOD o live con finestra di timeshift/DVR) e "Live Streaming" per il live puro → **si attiva in automatico col timeshift**. Sotto resta solo una barra transport (±10s, «Ricarica»), che NON è una timebar.
+   - Se gli scatti persistono anche in v4, prossimi sospetti (in ordine): percorso render (MetalPlayView/display link), provare `syncDecodeVideo`, `videoDelay`, `videoPlayerType`. Il pannello ⚙ → info (Display FPS / Dropped Frames / Audio Video sync) è lo strumento di diagnosi.
 
 ## 5. Repository, CI e comandi utili
 
@@ -97,7 +104,7 @@ gh run list --workflow=build-ios.yml --limit 5
 
 ## 8. Cose aperte / proposte concordate ma non fatte
 
-1. **Verificare la v3 su dispositivo** (il punto più importante): Display FPS stabile e Dropped Frames ~0 nel pannello ⚙ → info. Se ancora scatti → §4.3 (render path).
+1. **Buildare e verificare la v4 su dispositivo** (il punto più importante): video fluido senza loop, Display FPS stabile e Dropped Frames ~0 nel pannello ⚙ → info; verificare che la timebar sia una sola (quella integrata, toccando il video) e che su un manifest live con timeshift compaia lo slider invece di "Live Streaming". Se ancora scatti → §4 ultimo punto (render path).
 2. **Campo User-Agent nel form** (richiesta dell'utente, API verificata: `options.userAgent`, propagato anche ai segmenti) — da aggiungere: un TextField opzionale, vuoto = default "KSPlayer".
 3. **Cache SPM in CI** (`actions/cache` chiave su `Package.resolved`) per build più rapide — evitare il clone da ~900 MB a ogni run se le build diventano frequenti.
 4. Facoltativi: firma a pagamento in CI via secrets; supporto multi-key; upgrade a FFmpegKit 9.0.2 con engine custom.
