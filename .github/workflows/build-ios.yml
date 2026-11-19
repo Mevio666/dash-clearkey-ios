@@ -42,10 +42,13 @@ jobs:
 
       - name: Pacchettizza IPA non firmata
         run: |
-          APP="build/Build/Release-iphoneos/DashClearKey.app"
-          if [ ! -d "$APP" ]; then
-            echo "App non trovata: $APP"; exit 1
+          APP=$(find build/Build/Products -type d -name "DashClearKey.app" -print -quit)
+          if [ -z "$APP" ]; then
+            echo "App non trovata dentro build/Build/Products:"
+            find build -maxdepth 4 -type d
+            exit 1
           fi
+          echo "Trovata: $APP"
           mkdir -p Payload
           cp -R "$APP" Payload/
           zip -qry DashClearKey-unsigned.ipa Payload
