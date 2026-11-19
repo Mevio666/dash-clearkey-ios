@@ -9,6 +9,7 @@ Payload/
 
 # SPM
 .build/
+spm/
 
 # OS / editor
 .DS_Store
