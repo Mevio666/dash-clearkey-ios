@@ -93,6 +93,16 @@ final class PlaybackOptions: KSOptions {
         // 3) fallback: la prima traccia video (comportamento auto di KSPlayer)
         return tracks.indices.first
     }
+
+    /// Capacità della coda di frame video DECODIFICATI (MEPlayerItem.createCodec).
+    /// Default KSPlayer: 16 per il VOD ma solo 4 per il live (~160 ms a 25 fps):
+    /// basta un'attesa di rete sul confine di segmento DASH o un picco di decode
+    /// e la coda si svuota → il video si ferma mentre l'audio va avanti, poi
+    /// videoClockSync scarta i frame arrivati tardi. 16 anche sul live
+    /// (~0,6 s di cuscinetto, latenza live trascurabile per un'app di test).
+    override func videoFrameMaxCount(fps: Float, naturalSize: CGSize, isLive: Bool) -> UInt8 {
+        16
+    }
 }
 
 // MARK: - Schermata principale
@@ -257,7 +267,11 @@ struct PlayerScreen: View {
                     .foregroundStyle(.white)
             }
 
-            Spacer()
+            Spacer(minLength: 8)
+
+            StatsHUD(coordinator: coordinator)
+
+            Spacer(minLength: 8)
 
             Button {
                 // Riapre lo stream: per il live riparte dal bordo attuale,
@@ -284,15 +298,15 @@ struct PlayerScreen: View {
         options.formatContextOptions["cenc_decryption_key"] = keyHex
 
         // ─── Anti-delay / anti-scatti ───
-        // isSecondOpen: la riproduzione parte appena ci sono i primi frame
-        //   decodificati, senza attendere il buffer iniziale pieno (era il delay).
+        // (isSecondOpen / pre-buffer: vedi sotto, "Avvio con pre-buffer breve")
         // videoAdaptable: nessun cambio qualità automatico durante la
         //   riproduzione (lo switch di Representation causava gli scatti).
         // wantedVideo (PlaybackOptions): parte da qualità ≤ 2.5 Mbps,
         //   preferendo H.264, non più dal 4K dello stream demo.
         // autoSelectEmbedSubtitle: niente sottotitoli embed auto (meno carico).
         //
-        // ─── IL FIX DECISIVO per il video (fps bassi / frame droppati / loop) ───
+        // ─── Decoder (v4: elimina il LOOP; il lag/drop residuo era a valle,
+        //     nel display link → vedi KSOptions.preferredFrame in DashClearKeyApp) ───
         // hardwareDecode = true  +  asynchronousDecompression = FALSE.
         //
         // Perché NON asynchronousDecompression=true (era la v3, causava il loop):
@@ -313,14 +327,70 @@ struct PlayerScreen: View {
         //   Il crollo a 14 fps della v2 era la selezione traccia (4K/HEVC), non la
         //   via software in sé: ora wantedVideo cappa a H.264 ≤2.5 Mbps (decode
         //   leggero, multi-thread via decoderOptions["threads"]="auto").
-        options.isSecondOpen = true
+        //
+        // ─── Avvio con pre-buffer breve (anti-desync iniziale) ───
+        // isSecondOpen=true faceva partire la riproduzione con appena 2 frame
+        // video in coda: al primo download di segmento la coda si svuotava subito
+        // → video indietro rispetto all'audio fin dall'inizio, drop a raffica.
+        // Ora: isSecondOpen=false + preferredForwardBufferDuration=2 → parte
+        // dopo ~2 s di A/V bufferizzati (e ribufferizza a 2 s se la rete crolla).
+        // Il delay della v1 era dovuto al 4K; con la traccia ≤2,5 Mbps 2 s
+        // di buffer arrivano in fretta.
+        options.isSecondOpen = false
+        options.preferredForwardBufferDuration = 2
         options.videoAdaptable = false
         options.autoSelectEmbedSubtitle = false
-        options.preferredForwardBufferDuration = 5
         options.hardwareDecode = true
         options.asynchronousDecompression = false
 
         return KSVideoPlayerView(coordinator: coordinator, url: url, options: options, title: "DASH ClearKey")
+    }
+}
+
+// MARK: - Diagnostica di riproduzione
+
+/// HUD compatta sempre visibile, aggiornata 1×/s. Vista separata: si ridisegna
+/// solo questo testo, non tutto PlayerScreen/KSVideoPlayerView (main thread libero
+/// per il display link). `coordinator` è un `let` semplice, non osservato.
+struct StatsHUD: View {
+    let coordinator: KSVideoPlayer.Coordinator
+    @State private var stats = PlaybackStats()
+    private let timer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
+
+    var body: some View {
+        Text(stats.summary)
+            .font(.system(.caption2, design: .monospaced))
+            .foregroundStyle(.white.opacity(0.75))
+            .lineLimit(1)
+            .minimumScaleFactor(0.6)
+            .onReceive(timer) { _ in refresh() }
+    }
+
+    @MainActor
+    private func refresh() {
+        guard let player = coordinator.playerLayer?.player, let info = player.dynamicInfo else {
+            return
+        }
+        stats = PlaybackStats(
+            fps: info.displayFPS,
+            dropped: info.droppedVideoFrameCount + info.droppedVideoPacketCount,
+            avSyncMs: Int((info.audioVideoSyncDiff * 1000).rounded()),
+            bufferAhead: max(0, player.playableTime - player.currentPlaybackTime)
+        )
+    }
+}
+
+/// Valori letti da KSPlayer (`player.dynamicInfo`), gli stessi del pannello ⚙ → info.
+/// avSyncMs = tempo del prossimo frame video − clock audio: vicino a 0 / positivo
+/// = sincronizzato; molto negativo (< −160 ms circa) = video in ritardo → drop.
+struct PlaybackStats {
+    var fps: Double = 0
+    var dropped: UInt32 = 0
+    var avSyncMs: Int = 0
+    var bufferAhead: Double = 0
+
+    var summary: String {
+        String(format: "%2.0f fps · drop %u · A/V %+ld ms · buf %.1f s", fps, dropped, avSyncMs, bufferAhead)
     }
 }
 

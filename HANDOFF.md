@@ -19,10 +19,11 @@ Punto tecnico chiave: su iOS **non esiste via ufficiale** per ClearKey (Safari/E
 | Build CI GitHub Actions → IPA non firmata → sideload Sideloadly | ✅ 3 build riuscite |
 | ±10s + pulsante «Ricarica» (barra transport minima, NON timebar) | ✅ nella v4 |
 | Timebar unica = controlli integrati di KSVideoPlayerView (auto timeshift via `seekable`) | ✅ nella v4 (vedi §4.4) |
-| Fix decodifica video **loop/scatti** (v4: FFmpegDecode + hwaccel VideoToolbox, `asynchronousDecompression=false`) | ⚠️ **da ricompilare e verificare su dispositivo** — Display FPS / Dropped Frames nel pannello ⚙ → info |
+| Fix decodifica video **loop** (v4: FFmpegDecode + hwaccel VideoToolbox, `asynchronousDecompression=false`) | ✅ build `44528490213`; testata: il loop sparisce ma **lag/drop/A-V scollegati restano** → v5 |
+| Fix **lag video / frame droppati / A-V** (v5: display link nativo `preferredFrame=false`, coda frame 16 anche live, pre-buffer 2 s) + HUD diagnostica | ⚠️ **da buildare e verificare su dispositivo** — leggere la HUD nella barra in basso (vedi §4.5) |
 | IPA corrente | `dist\DashClearKey-unsigned.ipa` (v3, superata da v4) |
 
-Cronologia run Actions: `44425465534` ❌ (bug path packaging) → `44426330889` ✅ (v1) → `44516302669` ✅ (v2, barra+tuning) → `44520650368` ✅ (v3, hw self-built → loop). **v4** (questo commit): torna a FFmpegDecode con hwaccel VideoToolbox + timebar singola — da buildare.
+Cronologia run Actions: `44425465534` ❌ (bug path packaging) → `44426330889` ✅ (v1) → `44516302669` ✅ (v2, barra+tuning) → `44520650368` ✅ (v3, hw self-built → loop) → `44528490213` ✅ (v4, FFmpegDecode+hwaccel + timebar singola: niente loop, ma lag/drop). **v5**: fix display link / coda frame / pre-buffer + HUD — da buildare.
 
 ## 3. Architettura (il cuore)
 
@@ -61,7 +62,13 @@ SwiftUI (campi MPD/KID/Key)
 4. **v3: "video a bassi fps + drop OPPURE si loopa su un pezzo", audio ok** → la via `asynchronousDecompression=true` instrada su `VideoToolboxDecode` (decoder VT fatto in casa di KSPlayer) che **non riordina i frame**. Sui flussi DASH (B-frame + PTS che ripartono sui confini di segmento `.m4s`) i timestamp vanno fuori ordine → blocco/ripetizione di un pezzo o scatti. È esattamente il caso che il sorgente KSPlayer evita tenendo il flag a false di default.
    - **Fix v4** in `PlaybackOptions`/`playerView`: `asynchronousDecompression = false` + `hardwareDecode = true`. La decodifica passa da `FFmpegDecode`, che riordina correttamente i frame **e** usa l'hwaccel VideoToolbox di FFmpeg (via `createContext`→`getFormat`) → niente loop, fps pieni. Il crollo a 14 fps della v2 era la selezione traccia (4K/HEVC) prima del cap: ora `wantedVideo` cappa a H.264 ≤2,5 Mbps (software fallback comunque leggero, `threads=auto`).
    - **Timebar v4**: rimossa la `PlaybackBar` custom (era il duplicato: slider sotto + overlay KSPlayer sopra). Resta l'unica timebar integrata di `KSVideoPlayerView`, che mostra lo slider di seek solo se `player.seekable` (VOD o live con finestra di timeshift/DVR) e "Live Streaming" per il live puro → **si attiva in automatico col timeshift**. Sotto resta solo una barra transport (±10s, «Ricarica»), che NON è una timebar.
-   - Se gli scatti persistono anche in v4, prossimi sospetti (in ordine): percorso render (MetalPlayView/display link), provare `syncDecodeVideo`, `videoDelay`, `videoPlayerType`. Il pannello ⚙ → info (Display FPS / Dropped Frames / Audio Video sync) è lo strumento di diagnosi.
+5. **v4: loop sparito, ma "video lagga, frame droppati, A/V scollegati", audio ok** → stesso sintomo con 3 decoder diversi (v2 sw, v3 VT interno, v4 FFmpeg+VT) ⇒ **non è il decoder**, è a valle. Analisi sul sorgente KSPlayer 2.3.4 (clone locale):
+   - `MetalPlayView.draw` presenta **al massimo 1 frame per tick** del `CADisplayLink`; con `KSOptions.preferredFrame = true` (default) il display link viene portato a `preferredFrameRateRange(min: fps, max: 2·fps, preferred: fps)` → p.es. 30 Hz per contenuti 30 fps su iPhone 60 Hz, 24/25 Hz su ProMotion: **zero margine**. Ogni tick perso sul main thread lascia un frame indietro rispetto al clock audio → `KSOptions.videoClockSync` (diff < −4/fps) risponde con `dropNextFrame` / `flush` / `seek` → lag + drop, audio intatto.
+   - Coda frame decodificati `videoFrameMaxCount(isLive:)` = 16 VOD ma **4 sul live** (~160 ms): un'attesa di rete sul confine di segmento la svuota.
+   - `isSecondOpen=true` partiva con 2 frame in coda → desync immediato al primo download di segmento.
+   - Escluse con verifica: `discard` delle rappresentazioni non scelte è applicato (dashdec non scarica le altre 16); `bitRate` = `variant_bitrate` (scelta: H.264 720p 1,95 Mbps sul demo); latenza uscita audio già compensata (`AudioEnginePlayer`: `time − outputLatency`); `updateView` non riapre il player se l'URL non cambia; timestamp `FFmpegDecode` standard (`best_effort_timestamp`). ffprobe demo: H.264 timebase 1/24, start 0; HEVC start −0,083 s (format start_time −0,083, irrilevante per il sync).
+   - **Fix v5**: `KSOptions.preferredFrame = false` (in `DashClearKeyApp.init`, display link alla frequenza nativa 60/120 Hz), override `videoFrameMaxCount` → 16 sempre, `isSecondOpen=false` + `preferredForwardBufferDuration=2`. **HUD** nella barra in basso (1×/s, vista separata `StatsHUD`): `fps · drop · A/V ms · buf s` (stessi dati di ⚙ → info: `dynamicInfo.displayFPS`, `droppedVideoFrameCount+droppedVideoPacketCount`, `audioVideoSyncDiff`, `playableTime−currentPlaybackTime`).
+   - **Come leggere la HUD** (§4.5): fps ≈ fps del contenuto e drop fermo = ok. A/V molto negativo (< −160 ms) con buf alto ⇒ il video non tiene il passo nel render/decode (prossimo passo: `syncDecodeVideo`, `display`/`isUseDisplayLayer`, abbassare `maxInitialVideoBitrate`). buf che crolla a ~0 ⇒ rete/segmenti (prossimo passo: `preferredForwardBufferDuration` più alto, `maxBufferDuration`).
 
 ## 5. Repository, CI e comandi utili
 
@@ -104,7 +111,7 @@ gh run list --workflow=build-ios.yml --limit 5
 
 ## 8. Cose aperte / proposte concordate ma non fatte
 
-1. **Buildare e verificare la v4 su dispositivo** (il punto più importante): video fluido senza loop, Display FPS stabile e Dropped Frames ~0 nel pannello ⚙ → info; verificare che la timebar sia una sola (quella integrata, toccando il video) e che su un manifest live con timeshift compaia lo slider invece di "Live Streaming". Se ancora scatti → §4 ultimo punto (render path).
+1. **Buildare e verificare la v5 su dispositivo** (il punto più importante): video fluido e in sync, HUD con fps ≈ fps del contenuto, drop fermo, A/V vicino a 0; timebar unica (quella integrata, toccando il video) e, su un manifest live con timeshift, slider al posto di "Live Streaming". Se ancora lag → leggere la HUD come in §4.5 e riportare i 4 valori.
 2. **Campo User-Agent nel form** (richiesta dell'utente, API verificata: `options.userAgent`, propagato anche ai segmenti) — da aggiungere: un TextField opzionale, vuoto = default "KSPlayer".
 3. **Cache SPM in CI** (`actions/cache` chiave su `Package.resolved`) per build più rapide — evitare il clone da ~900 MB a ogni run se le build diventano frequenti.
 4. Facoltativi: firma a pagamento in CI via secrets; supporto multi-key; upgrade a FFmpegKit 9.0.2 con engine custom.
