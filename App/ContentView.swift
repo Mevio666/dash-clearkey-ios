@@ -68,7 +68,10 @@ struct PlayRequest: Identifiable {
 /// la prima traccia H.264, fallback alla prima video (comportamento "auto").
 /// Il valore ritornato è l'indice nell'array `tracks` (vedi MEPlayerItem.wantedVideo).
 final class PlaybackOptions: KSOptions {
-    var maxInitialVideoBitrate: Int64 = 2_500_000
+    /// Tetto di bitrate video: usato anche dal proxy live per non servire le
+    /// Representation più pesanti (meno download all'apertura).
+    static let defaultMaxVideoBitrate: Int64 = 2_500_000
+    var maxInitialVideoBitrate: Int64 = PlaybackOptions.defaultMaxVideoBitrate
 
     override func wantedVideo(tracks: [MediaPlayerTrack]) -> Int? {
         guard !tracks.isEmpty else { return nil }
@@ -209,32 +212,70 @@ struct ContentView: View {
     }
 }
 
+// MARK: - Risoluzione dello stream (diretto o via proxy live)
+
+/// Per i manifest LIVE con SegmentTimeline il player non apre l'URL originale ma
+/// il proxy locale (LiveDashProxy.swift), che aggira i bug live di FFmpeg 6.1 e
+/// rende possibile il timeshift. Per tutto il resto (VOD, ecc.) URL diretto.
+struct ResolvedStream {
+    let playURL: URL
+    let live: LiveStreamHandle?
+
+    static func resolve(_ url: URL) async -> ResolvedStream {
+        guard let session = await LiveDashSession.create(upstream: url, maxVideoBandwidth: PlaybackOptions.defaultMaxVideoBitrate) else {
+            return ResolvedStream(playURL: url, live: nil)
+        }
+        guard let handle = try? await LiveDashProxy.shared.register(session) else {
+            return ResolvedStream(playURL: url, live: nil)
+        }
+        return ResolvedStream(playURL: handle.manifestURL(generation: handle.initialGeneration), live: handle)
+    }
+}
+
 // MARK: - Schermata player
 
 struct PlayerScreen: View {
     let request: PlayRequest
 
     /// Coordinator esterno: pilota skip/reload dalla barra transport qui sotto.
-    /// Lo scrubbing/seek resta ai controlli integrati di KSVideoPlayerView.
     @StateObject private var coordinator = KSVideoPlayer.Coordinator()
+    @State private var resolved: ResolvedStream?
+    @State private var timeshift: LiveTimeshiftModel?
 
     var body: some View {
         VStack(spacing: 0) {
-            // ─── UNICA timebar = i controlli integrati di KSVideoPlayerView ───
-            // VideoTimeShowView mostra la barra di seek + tempo SOLO quando lo
-            // stream è seekable, altrimenti la scritta "Live Streaming":
-            //   player.seekable == true  → slider di scrubbing attivo
-            //                               (VOD, oppure LIVE con finestra di
-            //                                timeshift/DVR nel manifest)
-            //   player.seekable == false → "Live Streaming" (live puro, no DVR)
-            // Così la barra si abilita in automatico se il manifest live supporta
-            // il timeshift, senza euristiche nostre. Appare toccando il video.
-            playerView(url: request.url, keyHex: request.keyHex)
-                .frame(maxWidth: .infinity)
-                .frame(maxHeight: .infinity)
+            // ─── UNA sola timebar ───
+            // VOD: i controlli integrati di KSVideoPlayerView (VideoTimeShowView:
+            //   slider di seek quando lo stream è seekable; appare toccando il video).
+            // LIVE: il demuxer non è seekable → la barra integrata mostra solo
+            //   "Live Streaming"; se il manifest ha timeShiftBufferDepth ≥ 60 s
+            //   compare automaticamente la TimeshiftBar qui sotto (unica timebar).
+            Group {
+                if let resolved {
+                    playerView(url: resolved.playURL, keyHex: request.keyHex)
+                } else {
+                    VStack(spacing: 12) {
+                        ProgressView()
+                            .tint(.white)
+                        Text("Analisi del manifest…")
+                            .font(.footnote)
+                            .foregroundStyle(.white.opacity(0.8))
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .frame(maxHeight: .infinity)
+
+            if let timeshift {
+                TimeshiftBar(model: timeshift, coordinator: coordinator) { delay in
+                    reopen(liveDelay: delay)
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 10)
+            }
 
             // Barra transport minima: NON è una timebar (niente slider né tempo),
-            // tiene solo ±10s e «Ricarica» — utile per gli stalli e per il live.
+            // tiene solo ±10s, HUD e «Ricarica».
             transportBar
                 .padding(.horizontal, 16)
                 .padding(.top, 10)
@@ -247,12 +288,72 @@ struct PlayerScreen: View {
         }
         .background(Color.black)
         .preferredColorScheme(.dark)
+        .task {
+            guard resolved == nil else {
+                return
+            }
+            let result = await ResolvedStream.resolve(request.url)
+            if let live = result.live, live.supportsTimeshift {
+                timeshift = LiveTimeshiftModel(handle: live)
+            }
+            resolved = result
+        }
+        .onDisappear {
+            if let live = resolved?.live {
+                Task {
+                    await LiveDashProxy.shared.unregister(token: live.token)
+                }
+            }
+        }
+    }
+
+    /// Riapre lo stream da zero (stop → replace → play), come fa KSPlayerLayer
+    /// quando cambia URL: il vecchio item viene chiuso (interrompe anche le letture
+    /// in attesa al bordo live) e ne nasce uno nuovo con opzioni fresche.
+    /// Live: nuova "generazione" del proxy con il ritardo voluto (nil = al live).
+    /// VOD: riparte dall'inizio (come il vecchio «Ricarica»).
+    @MainActor
+    private func reopen(liveDelay: Double?) {
+        guard let layer = coordinator.playerLayer else {
+            return
+        }
+        let keyHex = request.keyHex
+        guard let live = resolved?.live else {
+            layer.stop()
+            layer.player.replace(url: layer.url, options: PlayerScreen.makeOptions(keyHex: keyHex))
+            layer.play()
+            return
+        }
+        timeshift?.prepareForReopen(delay: liveDelay)
+        let model = timeshift
+        Task { @MainActor in
+            let generation = await live.session.beginOpen(delay: liveDelay)
+            model?.didBeginOpen(generation: generation)
+            layer.stop()
+            layer.player.replace(url: live.manifestURL(generation: generation), options: PlayerScreen.makeOptions(keyHex: keyHex))
+            layer.play()
+        }
+    }
+
+    /// ±10 s: sul VOD è un seek; sul live con timeshift è una riapertura con
+    /// ritardo ±10 s (FFmpeg 6.1 non fa seek sui live).
+    @MainActor
+    private func skip(_ seconds: Double) {
+        if resolved?.live == nil {
+            coordinator.skip(interval: Int(seconds))
+            return
+        }
+        guard let timeshift, let delay = timeshift.delay else {
+            return
+        }
+        let target = delay - seconds
+        reopen(liveDelay: target <= timeshift.minDelay ? nil : target)
     }
 
     private var transportBar: some View {
         HStack(spacing: 22) {
             Button {
-                coordinator.skip(interval: -10)
+                skip(-10)
             } label: {
                 Image(systemName: "gobackward.10")
                     .font(.system(size: 19, weight: .semibold))
@@ -260,7 +361,7 @@ struct PlayerScreen: View {
             }
 
             Button {
-                coordinator.skip(interval: 10)
+                skip(10)
             } label: {
                 Image(systemName: "goforward.10")
                     .font(.system(size: 19, weight: .semibold))
@@ -274,9 +375,9 @@ struct PlayerScreen: View {
             Spacer(minLength: 8)
 
             Button {
-                // Riapre lo stream: per il live riparte dal bordo attuale,
-                // per gli stalli ripristina la riproduzione.
-                coordinator.playerLayer?.prepareToPlay()
+                // Riapre lo stream: per il live riparte dal bordo live,
+                // per il VOD dall'inizio.
+                reopen(liveDelay: nil)
             } label: {
                 Label("Ricarica", systemImage: "arrow.clockwise")
                     .font(.system(.footnote, design: .rounded).weight(.semibold))
@@ -289,6 +390,10 @@ struct PlayerScreen: View {
     }
 
     private func playerView(url: URL, keyHex: String) -> some View {
+        KSVideoPlayerView(coordinator: coordinator, url: url, options: PlayerScreen.makeOptions(keyHex: keyHex), title: "DASH ClearKey")
+    }
+
+    static func makeOptions(keyHex: String) -> PlaybackOptions {
         let options = PlaybackOptions()
         // ═══════════ IL CUORE DELL'APP ═══════════
         // La chiave ClearKey arriva al demuxer DASH di FFmpeg (KSMEPlayer):
@@ -342,8 +447,7 @@ struct PlayerScreen: View {
         options.autoSelectEmbedSubtitle = false
         options.hardwareDecode = true
         options.asynchronousDecompression = false
-
-        return KSVideoPlayerView(coordinator: coordinator, url: url, options: options, title: "DASH ClearKey")
+        return options
     }
 }
 
