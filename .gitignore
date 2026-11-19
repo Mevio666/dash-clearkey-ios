@@ -1,0 +1,19 @@
+# Progetto Xcode generato da XcodeGen (si rigenera con `xcodegen generate`)
+*.xcodeproj
+
+# Build / CI
+build/
+DerivedData/
+Payload/
+*.ipa
+
+# SPM
+.build/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+xcuserdata/
+*.xcuserstate
+.vscode/
+.idea/

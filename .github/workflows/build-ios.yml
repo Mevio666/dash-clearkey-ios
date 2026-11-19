@@ -1,0 +1,59 @@
+name: build-ios
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: IPA non firmata (dispositivo iOS)
+    runs-on: macos-15
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Info toolchain
+        run: xcodebuild -version && swift --version
+
+      - name: Installa XcodeGen
+        run: brew install xcodegen
+
+      - name: Genera progetto Xcode
+        run: xcodegen generate
+
+      - name: Risolvi dipendenze SPM (KSPlayer + FFmpegKit ~900MB)
+        run: xcodebuild -project DashClearKey.xcodeproj -scheme DashClearKey -resolvePackageDependencies
+
+      - name: Build (Release, dispositivo, senza firma)
+        run: |
+          set -o pipefail
+          xcodebuild -project DashClearKey.xcodeproj \
+            -scheme DashClearKey \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            -quiet \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            build
+
+      - name: Pacchettizza IPA non firmata
+        run: |
+          APP="build/Build/Release-iphoneos/DashClearKey.app"
+          if [ ! -d "$APP" ]; then
+            echo "App non trovata: $APP"; exit 1
+          fi
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          zip -qry DashClearKey-unsigned.ipa Payload
+          ls -lh DashClearKey-unsigned.ipa
+
+      - name: Carica artefatto
+        uses: actions/upload-artifact@v4
+        with:
+          name: DashClearKey-unsigned-ipa
+          path: DashClearKey-unsigned.ipa
+          if-no-files-found: error

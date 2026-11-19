@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DASH ClearKey — test desktop</title>
+<script src="https://cdn.dashjs.org/latest/dash.all.min.js"></script>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 720px; margin: 24px auto; padding: 0 12px; background: #111; color: #eee; }
+  h1 { font-size: 1.3rem; }
+  label { display: block; margin: 10px 0 2px; font-size: .85rem; color: #9fd; }
+  input { width: 100%; box-sizing: border-box; padding: 8px; font-family: ui-monospace, monospace;
+          background: #1d1d1d; color: #eee; border: 1px solid #444; border-radius: 6px; }
+  video { width: 100%; margin-top: 14px; background: #000; border-radius: 8px; }
+  button { margin-top: 14px; padding: 10px 18px; font-size: 1rem; border: 0; border-radius: 8px;
+           background: #34c759; color: #04140a; font-weight: 700; cursor: pointer; }
+  .warn { background: #3a2a00; border: 1px solid #7a5b00; color: #ffd60a; padding: 10px; border-radius: 8px; font-size: .85rem; }
+</style>
+</head>
+<body>
+  <h1>MPEG-DASH + ClearKey — player di test (dash.js, EME)</h1>
+
+  <p class="warn">
+    ⚠️ ClearKey via EME funziona solo su <b>Chrome / Edge / Firefox</b> (desktop e Android).
+    <b>Safari/iOS non supporta ClearKey</b>: per quello serve l'app nativa del repo (KSPlayer/FFmpeg),
+    che decifra i segmenti manualmente come fa Kodi con InputStream Adaptive.
+  </p>
+
+  <label for="mpd">URL manifest .mpd</label>
+  <input id="mpd" value="https://media.axprod.net/TestVectors/v7-MultiDRM-SingleKey/Manifest_ClearKey.mpd">
+
+  <label for="kid">KID (hex, UUID o base64)</label>
+  <input id="kid" value="nrQFDeRLSAKTLifXUIPiZg">
+
+  <label for="key">Key (hex o base64)</label>
+  <input id="key" value="FmY0xnWCPCNaSpRG-tUuTQ">
+
+  <button onclick="play()">▶ Riproduci</button>
+
+  <video id="video" controls></video>
+  <p id="status" style="color:#9fd;font-size:.85rem"></p>
+
+<script>
+  // Accetta hex/UUID/base64(base64url) e restituisce 32 caratteri hex lowercase
+  function toHex(s) {
+    s = s.trim();
+    const stripped = s.replace(/[-:\s]/g, '');
+    if (/^[0-9a-fA-F]{32}$/.test(stripped)) return stripped.toLowerCase();
+    let b64 = s.replace(/-/g, '+').replace(/_/g, '/');
+    while (b64.length % 4 !== 0) b64 += '=';
+    const bytes = atob(b64);
+    return Array.from(bytes, c => c.charCodeAt(0).toString(16).padStart(2, '0')).join('');
+  }
+
+  function play() {
+    const url = document.getElementById('mpd').value.trim();
+    const kidHex = toHex(document.getElementById('kid').value);
+    const keyHex = toHex(document.getElementById('key').value);
+    const status = document.getElementById('status');
+    const video = document.getElementById('video');
+
+    if (!kidHex || !keyHex) { status.textContent = 'KID/Key non validi (32 hex o base64 di 16 byte)'; return; }
+
+    // dash.js: ClearKey via EME (org.w3.clearkey)
+    const protData = {
+      'org.w3.clearkey': {
+        clearkeys: { [kidHex]: keyHex }
+      }
+    };
+
+    status.textContent = 'Apertura stream e richiesta chiavi ClearKey…';
+    video.innerHTML = '';
+    const player = dashjs.MediaPlayer().create();
+    player.updateSettings({ streaming: { buffer: { fastSwitchEnabled: true } } });
+    player.initialize(video, url, true);
+    player.setProtectionData(protData);
+    player.on(dashjs.MediaPlayer.events.ERROR, e => {
+      status.textContent = 'ERRORE: ' + (e.error?.message || e.error || 'sconosciuto');
+    });
+    player.on(dashjs.MediaPlayer.events.PLAYBACK_STARTED, () => { status.textContent = 'Playback avviato ✅'; });
+  }
+</script>
+</body>
+</html>
