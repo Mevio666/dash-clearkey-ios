@@ -1,0 +1,118 @@
+# HANDOFF — Dash ClearKey (app di prova iOS per MPEG-DASH + ClearKey)
+
+Data: 19/11/2026 · Repo: https://github.com/Mevio666/dash-clearkey-ios (privato) · Account: Mevio666 · Ramo: `main` (ultimo commit: `5d4b44b`)
+
+---
+
+## 1. Contesto e obiettivo
+
+L'utente ha notato che **Kodi con [inputstream.adaptive](https://github.com/xbmc/inputstream.adaptive) riproduce DASH protetto ClearKey anche su iOS** e ha chiesto un'app di prova nativa che faccia lo stesso. Vincoli: sviluppo da **Windows** (nessun Mac) → build su **GitHub Actions** (runner macOS); GitHub CLI installato e autenticato.
+
+Punto tecnico chiave: su iOS **non esiste via ufficiale** per ClearKey (Safari/EME non lo supporta, AVPlayer non supporta DASH). La soluzione — identica a Kodi/ISA — è un player che **decifra da solo** i segmenti CENC/CBCS con la chiave fornita, senza DRM di sistema.
+
+## 2. Stato attuale
+
+| Cosa | Stato |
+|---|---|
+| App iOS (SwiftUI) con campi MPD/KID/Key + stream demo precaricato | ✅ funziona |
+| Pipeline ClearKey (demuxer DASH FFmpeg + `cenc_decryption_key`) | ✅ **validata end-to-end su PC** con ffmpeg locale: con chiave decodifica, senza chiave cascata di errori H.264 |
+| Build CI GitHub Actions → IPA non firmata → sideload Sideloadly | ✅ 3 build riuscite |
+| Barra seek fissa + ±10s + pulsante «Ricarica» stream | ✅ nella v3 |
+| Fix decodifica **hardware** VideoToolbox (v3, vedi §4) | ⚠️ **build riuscita, NON ancora verificata su dispositivo** — verificare Display FPS / Dropped Frames nel pannello ⚙ → info |
+| IPA corrente | `dist\DashClearKey-unsigned.ipa` (13,3 MB, 13:15, run `44520650368`) |
+
+Cronologia run Actions: `44425465534` ❌ (bug path packaging) → `44426330889` ✅ (v1) → `44516302669` ✅ (v2, barra+tuning) → `44520650368` ✅ (v3, hw decode — in attesa di test).
+
+## 3. Architettura (il cuore)
+
+```
+SwiftUI (campi MPD/KID/Key)
+  └─ KSVideoPlayerView(coordinator:url:options:)          [KSPlayer 2.3.4, riga open source]
+       └─ KSOptions.formatContextOptions["cenc_decryption_key"] = <KEY hex>   ← LA riga magica
+            └─ KSMEPlayer (engine FFmpeg, firstPlayerType impostato in DashClearKeyApp)
+                 └─ MEPlayerItem.openThread: avformat_open_input(url, options)
+                      └─ demuxer DASH (dashdec) → scarica .m4s, propaga "decryption_key" ai sotto-input mov
+                           └─ decifratura CENC (AES-CTR) / CBCS (AES-CBC) al volo (ISO/IEC 23001-7)
+                                └─ VideoToolboxDecode (hw) → MetalPlayView (render), AudioEnginePlayer (audio)
+```
+
+**Perché queste versioni (NON aggiornare alla leggera):**
+- **KSPlayer 2.3.4** (`from: 2.3.4` in `project.yml`): ultima riga **open source**. Dalla 5.x il modulo engine è un binario **senza slice `ios-arm64`** (solo simulatore/macOS/tvOS) → non linka su iPhone reale, e LGPL è a pagamento.
+- **FFmpegKit 6.1.4** (risolta da KSPlayer via `from: 6.1.3`): xcframework **con slice `ios-arm64`** ✓, GPL, ~900 MB (repo enorme → prima build CI lenta, poi ok). Repo attivamente mantenuto (kingSlay/FFmpegKit, tag fino a 9.0.2 = ffmpeg 9).
+- FFmpeg 6.1 include `cenc_decryption_key` nel demuxer DASH (verificato su tag `n6.1` di dashdec.c, righe 155/1904/2347).
+
+**Riferimenti ai sorgenti verificati** (KSPlayer 2.3.4 / FFmpeg 6.1) — utili per qualunque modifica futura:
+- `MEPlayerItem.swift:191-202` — avformat_open_input con `options.formatContextOptions.avOptions` (il punto dove la chiave entra in FFmpeg)
+- `dashdec.c:1904-1905` — dashdec propaga `decryption_key` a ogni segmento
+- `MEPlayerItemTrack.swift:300-316` — `makeDecode`: il ramo **hardware** richiede `asynchronousDecompression && hardwareDecode`, altrimenti decodifica **software** (`FFmpegDecode`)
+- `KSOptions.swift:64-68` — `userAgent` → `formatContextOptions["user_agent"]` (propaga a manifest **e** segmenti, via `ffio_copy_url_options`/`av_dict_copy` in dashdec)
+- `KSPlayerLayer.swift:488` — `prepareToPlay()` (usato dal pulsante «Ricarica»)
+- Statics default (`KSOptions.swift:458-476`): `preferredForwardBufferDuration=3`, `maxBufferDuration=30`, `isSecondOpen=false`, `hardwareDecode=true`, **`asynchronousDecompression=false`** ← il colpevole degli scatti video
+
+## 4. Cronologia debug (per non ripetere errori)
+
+1. **Run CI #1 fallita** — packaging: l'app con `-derivedDataPath build` sta in `build/Build/Products/Release-iphoneos/`, non in `build/Build/...`. Fix: `find build/Build/Products -name DashClearKey.app`.
+2. **v1: delay all'avvio + scatti** — cause: `isSecondOpen=false` (attende buffer pieno), `videoAdaptable` (ABR switching a riproduzione in corso), selezione qualità massima (partiva il 4K sul demo). Fix in `PlaybackOptions`.
+3. **v2: "video a scatti, audio ok"** — dati dall'utente (⚙ info: **Display FPS 14, ~200 dropped frames**, iPhone 12, sia demo che stream proprio) → **audio fluido ⇒ non rete** → causa trovata nel sorgente: default `asynchronousDecompression=false` → **decodifica video software** (`FFmpegDecode`) invece di `VideoToolboxDecode`. Fix v3: `asynchronousDecompression=true` + `hardwareDecode=true` + `wantedVideo` più sicuro (preferisce **H.264**, cap ≤2,5 Mbps, e se `variant_bitrate` manca non si fida dell'ordinamento → prima traccia video). **In attesa di verifica su dispositivo.**
+   - Se gli scatti persistono anche in v3, prossimi sospetti (in ordine): percorso render (MetalPlayView/display link), provare `syncDecodeVideo`, `videoDelay`, `videoPlayerType`. Il pannello ⚙ → info (Display FPS / Dropped Frames / Audio Video sync) è lo strumento di diagnosi.
+
+## 5. Repository, CI e comandi utili
+
+- Cartella locale: `C:\Users\Mario\Documents\dash_clear_key` (git 2.56, gh autenticato).
+- `project.yml` (XcodeGen) genera `DashClearKey.xcodeproj` — **il .xcodeproj è generato e va tenuto fuori da git** (già in `.gitignore`).
+- Workflow `.github/workflows/build-ios.yml`: runner `macos-15` → `brew install xcodegen` → `xcodegen generate` → resolve SPM → build unsigned (`CODE_SIGNING_ALLOWED=NO`) → zip `Payload/` → artefatto **`DashClearKey-unsigned-ipa`**. Push su `main` (esclusi `*.md`) o `workflow_dispatch`. Durata ~5-11 min (prime build più lente: clone SPM ~900 MB).
+- I push di sole modifiche a file `.md` non fanno partire la CI (`paths-ignore` nel workflow).
+
+```powershell
+# scaricare l'ultima IPA
+gh run download <run-id> --name DashClearKey-unsigned-ipa --dir dist
+# seguire una build
+gh run watch <run-id> --exit-status
+# vedere le run
+gh run list --workflow=build-ios.yml --limit 5
+```
+
+**Installazione su iPhone (Windows, senza account a pagamento):** Sideloadly + iTunes (driver) → trascinare `dist\DashClearKey-unsigned.ipa` → Apple ID personale → firma e installa. Profilo gratuito: **scade dopo 7 giorni**, si reinstalla dal nulla in ~30 s. In Impostazioni → Generali → VPN e gestione dispositivo → fidarsi del profilo. Con account Developer a pagamento si può firmare direttamente in CI via secrets (p12 + provisioning profile) — da implementare se serve.
+
+## 6. Come si testa
+
+- **In app**: campi MPD/KID/Key accettano hex, UUID (`xxxxxxxx-xxxx-…`) o base64/base64url (16 byte). Demo precaricata:
+  - MPD: `https://media.axprod.net/TestVectors/v7-MultiDRM-SingleKey/Manifest_ClearKey.mpd` (H.264 fino a 4K + HEVC + AAC, 12 min, schema **cenc**)
+  - KID: `9EB4050DE44B4802932E27D75083E266` · Key: `166634C675823C235A4A9446FAD52E4D` (asset di test pubblico Axinom)
+- **Su PC prima dell'iPhone** (pipeline identica, ffmpeg 5.1+; sul PC dell'utente c'è ffmpeg 9.0.2 gyan full):
+  ```powershell
+  .\scripts\test-clearkey-ffmpeg.ps1 [-Mpd <url>] [-Key <hex>] [-Seconds 10]
+  ```
+  equivalente: `ffmpeg -ss 10 -cenc_decryption_key <KEY> -i <MPD> -map 0:v:0 -frames:v 1 -update 1 -y frame.png`. Senza chiave → errori H.264 a cascata (il contenuto è cifrato davvero).
+- **Web** (`web/player.html`): dash.js + ClearKey via EME, solo Chrome/Edge/Firefox desktop (utile per validare KID/Key in 10 s; Safari/iOS non supportano ClearKey EME — è il motivo dell'app).
+
+## 7. Limiti noti
+
+- **Una sola chiave per stream** (`cenc_decryption_key`); multi-key richiede `cenc_decryption_keys` (KID→key) disponibile in FFmpeg ≥ 7 → oggi non raggiungibile restando su KSPlayer 2.3.4/FFmpegKit 6.1 (piattaforma per l'upgrade: engine custom su FFmpegKit 9.0.2).
+- Segmenti **MP4/fMP4** con CENC/CBCS; non copre WebM cifrato.
+- **Licenze GPL** (KSPlayer 2.3.4 e FFmpegKit): ok per uso personale/test; distribuzione commerciale richiede la LGPL a pagamento di kingslay (o engine custom).
+- iOS 16+ (per `KSVideoPlayerView`), iPhone/iPad.
+- KSPlayer 2.3.4 usa `.enableExperimentalFeature("StrictConcurrency")`: accettato anche dal compilatore Swift 6/Xcode 16; se un futuro runner dovesse lamentarsi → step `sudo xcode-select -s /Applications/Xcode_15.4.app` prima del build (fallback documentato, non ancora necessario).
+- Il KID inserito nel form è **solo di verifica/visualizzazione**: a decifrare è la Key.
+
+## 8. Cose aperte / proposte concordate ma non fatte
+
+1. **Verificare la v3 su dispositivo** (il punto più importante): Display FPS stabile e Dropped Frames ~0 nel pannello ⚙ → info. Se ancora scatti → §4.3 (render path).
+2. **Campo User-Agent nel form** (richiesta dell'utente, API verificata: `options.userAgent`, propagato anche ai segmenti) — da aggiungere: un TextField opzionale, vuoto = default "KSPlayer".
+3. **Cache SPM in CI** (`actions/cache` chiave su `Package.resolved`) per build più rapide — evitare il clone da ~900 MB a ogni run se le build diventano frequenti.
+4. Facoltativi: firma a pagamento in CI via secrets; supporto multi-key; upgrade a FFmpegKit 9.0.2 con engine custom.
+
+## 9. Mappa dei file
+
+```
+dash_clear_key/
+├── project.yml                     # spec XcodeGen (dipendenza KSPlayer 2.3.4)
+├── App/
+│   ├── DashClearKeyApp.swift        # entry: imposta KSOptions.firstPlayerType = KSMEPlayer.self
+│   └── ContentView.swift            # form (MPD/KID/Key) + PlaybackOptions + PlaybackBar + PlayerScreen
+├── .github/workflows/build-ios.yml # CI → IPA non firmata (paths-ignore: *.md)
+├── scripts/test-clearkey-ffmpeg.ps1# test pipeline su PC
+├── web/player.html                 # tester web dash.js (desktop, EME)
+├── dist/DashClearKey-unsigned.ipa  # artefatto installabile (v3, non ancora testata su device)
+└── README.md                       # guida d'uso + troubleshooting
+```
