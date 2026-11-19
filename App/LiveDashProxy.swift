@@ -583,7 +583,6 @@ actor LiveDashSession {
 
     nonisolated let upstreamURL: URL
     nonisolated let timeShiftDepth: Double
-    nonisolated let maxVideoBandwidth: Int64
 
     private var document: XElement
     private var layout: MPDLayout
@@ -600,11 +599,10 @@ actor LiveDashSession {
     private var maxRequested: [String: Int64] = [:]
     private var initCache: [String: Data] = [:]
 
-    private init(upstreamURL: URL, document: XElement, layout: MPDLayout, maxVideoBandwidth: Int64) {
+    private init(upstreamURL: URL, document: XElement, layout: MPDLayout) {
         self.upstreamURL = upstreamURL
         self.document = document
         self.layout = layout
-        self.maxVideoBandwidth = maxVideoBandwidth
         templates = layout.templates.map { TimelineTemplateState($0) }
         timeShiftDepth = DashTemplate.isoDuration(document.attr("timeShiftBufferDepth")) ?? 0
         minimumUpdatePeriod = DashTemplate.isoDuration(document.attr("minimumUpdatePeriod")) ?? 2
@@ -613,7 +611,7 @@ actor LiveDashSession {
 
     /// Crea la sessione solo per MPD dinamici con SegmentTimeline; altrimenti nil
     /// (il player apre l'URL originale direttamente, come prima).
-    static func create(upstream: URL, maxVideoBandwidth: Int64) async -> LiveDashSession? {
+    static func create(upstream: URL) async -> LiveDashSession? {
         let response = await UpstreamHTTP.get(upstream)
         guard response.status == 200,
               let document = XElement.parse(response.data),
@@ -623,7 +621,7 @@ actor LiveDashSession {
         else {
             return nil
         }
-        return LiveDashSession(upstreamURL: upstream, document: document, layout: layout, maxVideoBandwidth: maxVideoBandwidth)
+        return LiveDashSession(upstreamURL: upstream, document: document, layout: layout)
     }
 
     func currentGeneration() -> Int {
@@ -767,7 +765,6 @@ actor LiveDashSession {
 
     private func servedManifest(now: Date) -> Data {
         let targets = resolvedOpenTargets(now: now)
-        let kept = keptRepresentationIDs
         let mpd = document.deepCopy()
         mpd.removeDescendants(named: ["Location", "PatchLocation", "BaseURL", "UTCTiming", "ContentProtection",
                                       "ProducerReferenceTime", "EventStream", "InbandEventStream"])
@@ -794,10 +791,6 @@ actor LiveDashSession {
                     continue
                 }
                 let ref = layout.reps[repIndex]
-                guard kept.contains(ref.id) else {
-                    removed.insert(ObjectIdentifier(representation))
-                    continue
-                }
                 representation.children.removeAll { $0.localName == "SegmentTemplate" }
                 representation.children.insert(segmentTemplateElement(for: ref, targets: targets), at: 0)
             }
@@ -912,17 +905,6 @@ actor LiveDashSession {
         openTargets = targets
         openStart = anchor
         return targets
-    }
-
-    /// Le Representation video sopra il tetto di bitrate non vengono servite
-    /// (meno download all'apertura; KSPlayer non le sceglierebbe comunque).
-    private var keptRepresentationIDs: Set<String> {
-        let videos = layout.reps.filter(\.isVideo)
-        var allowed = videos.filter { $0.bandwidth > 0 && $0.bandwidth <= maxVideoBandwidth }
-        if allowed.isEmpty, let lowest = videos.min(by: { $0.bandwidth < $1.bandwidth }) {
-            allowed = [lowest]
-        }
-        return Set(layout.reps.filter { !$0.isVideo }.map(\.id) + allowed.map(\.id))
     }
 
     // MARK: Tempo e ritardo

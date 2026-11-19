@@ -1,3 +1,4 @@
+import CoreMedia
 import KSPlayer
 import SwiftUI
 
@@ -61,40 +62,48 @@ struct PlayRequest: Identifiable {
 
 // MARK: - Opzioni di riproduzione "tuned"
 
-/// KSOptions con selezione iniziale della traccia video sotto controllo:
-/// parte da una qualità ragionevole invece che dalla massima disponibile,
-/// preferendo codec H.264 (decodifica più economica). Se il bitrate non è
-/// noto (`variant_bitrate` assente), non si fida dell'ordinamento: sceglie
-/// la prima traccia H.264, fallback alla prima video (comportamento "auto").
+/// KSOptions con la scelta della traccia video sotto controllo.
+/// Tutte le qualità sono disponibili (menu «Qualità» nella barra in basso):
+/// - se l'utente ne ha scelta una (`preferredVideoBitrate`) si apre quella;
+/// - altrimenti la migliore H.264 fino a 1080p (oltre non serve sullo schermo
+///   del telefono); se non ci sono H.264 la migliore fino a 1080p di qualunque
+///   codec. Bitrate da `variant_bitrate` del manifest.
 /// Il valore ritornato è l'indice nell'array `tracks` (vedi MEPlayerItem.wantedVideo).
 final class PlaybackOptions: KSOptions {
-    /// Tetto di bitrate video: usato anche dal proxy live per non servire le
-    /// Representation più pesanti (meno download all'apertura).
-    static let defaultMaxVideoBitrate: Int64 = 2_500_000
-    var maxInitialVideoBitrate: Int64 = PlaybackOptions.defaultMaxVideoBitrate
+    static let automaticMaxHeight: Int32 = 1080
+
+    /// Qualità scelta nel menu (bitrate della Representation); nil = automatica.
+    var preferredVideoBitrate: Int64?
 
     override func wantedVideo(tracks: [MediaPlayerTrack]) -> Int? {
         guard !tracks.isEmpty else { return nil }
+        if let preferred = preferredVideoBitrate,
+           let chosen = tracks.indices.min(by: { abs(tracks[$0].bitRate - preferred) < abs(tracks[$1].bitRate - preferred) })
+        {
+            return chosen
+        }
+        let h264 = tracks.indices.filter { PlaybackOptions.isH264(tracks[$0]) }
+        let candidates = h264.isEmpty ? Array(tracks.indices) : h264
+        let withinHeight = candidates.filter {
+            let height = PlaybackOptions.height(of: tracks[$0])
+            return height == 0 || height <= PlaybackOptions.automaticMaxHeight
+        }
+        let pool = withinHeight.isEmpty ? candidates : withinHeight
+        // A parità di bitrate (o bitrate ignoto) max(by:) tiene la prima: ordine del manifest.
+        return pool.max { tracks[$0].bitRate < tracks[$1].bitRate }
+    }
 
-        func codecName(_ track: MediaPlayerTrack) -> String {
-            (track as? FFmpegAssetTrack)?.codecName ?? track.name
-        }
-        func isH264(_ track: MediaPlayerTrack) -> Bool {
-            let c = codecName(track).lowercased()
-            return c.contains("h264") || c.contains("avc")
-        }
+    static func isH264(_ track: MediaPlayerTrack) -> Bool {
+        let codec = ((track as? FFmpegAssetTrack)?.codecName ?? track.name).lowercased()
+        return codec.contains("h264") || codec.contains("avc")
+    }
 
-        // 1) miglior traccia H.264 entro la soglia di bitrate
-        let h264Capped = tracks.indices.filter { isH264(tracks[$0]) && tracks[$0].bitRate <= maxInitialVideoBitrate }
-        if let best = h264Capped.max(by: { tracks[$0].bitRate < tracks[$1].bitRate }) {
-            return best
+    /// Altezza in pixel della traccia video (0 se non nota).
+    static func height(of track: MediaPlayerTrack) -> Int32 {
+        guard let description = track.formatDescription else {
+            return 0
         }
-        // 2) altrimenti la prima traccia H.264 disponibile
-        if let first = tracks.indices.first(where: { isH264(tracks[$0]) }) {
-            return first
-        }
-        // 3) fallback: la prima traccia video (comportamento auto di KSPlayer)
-        return tracks.indices.first
+        return CMVideoFormatDescriptionGetDimensions(description).height
     }
 
     /// Capacità della coda di frame video DECODIFICATI (MEPlayerItem.createCodec).
@@ -222,7 +231,7 @@ struct ResolvedStream {
     let live: LiveStreamHandle?
 
     static func resolve(_ url: URL) async -> ResolvedStream {
-        guard let session = await LiveDashSession.create(upstream: url, maxVideoBandwidth: PlaybackOptions.defaultMaxVideoBitrate) else {
+        guard let session = await LiveDashSession.create(upstream: url) else {
             return ResolvedStream(playURL: url, live: nil)
         }
         guard let handle = try? await LiveDashProxy.shared.register(session) else {
@@ -241,6 +250,8 @@ struct PlayerScreen: View {
     @StateObject private var coordinator = KSVideoPlayer.Coordinator()
     @State private var resolved: ResolvedStream?
     @State private var timeshift: LiveTimeshiftModel?
+    /// Qualità scelta nel menu (bitrate); nil = automatica. Sopravvive alle riaperture.
+    @State private var preferredVideoBitrate: Int64?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -313,14 +324,14 @@ struct PlayerScreen: View {
     /// Live: nuova "generazione" del proxy con il ritardo voluto (nil = al live).
     /// VOD: riparte dall'inizio (come il vecchio «Ricarica»).
     @MainActor
-    private func reopen(liveDelay: Double?) {
+    private func reopen(liveDelay: Double?, videoBitrate: Int64? = nil) {
         guard let layer = coordinator.playerLayer else {
             return
         }
-        let keyHex = request.keyHex
+        let options = PlayerScreen.makeOptions(keyHex: request.keyHex, preferredVideoBitrate: videoBitrate ?? preferredVideoBitrate)
         guard let live = resolved?.live else {
             layer.stop()
-            layer.player.replace(url: layer.url, options: PlayerScreen.makeOptions(keyHex: keyHex))
+            layer.player.replace(url: layer.url, options: options)
             layer.play()
             return
         }
@@ -330,9 +341,29 @@ struct PlayerScreen: View {
             let generation = await live.session.beginOpen(delay: liveDelay)
             model?.didBeginOpen(generation: generation)
             layer.stop()
-            layer.player.replace(url: live.manifestURL(generation: generation), options: PlayerScreen.makeOptions(keyHex: keyHex))
+            layer.player.replace(url: live.manifestURL(generation: generation), options: options)
             layer.play()
         }
+    }
+
+    /// Cambio qualità dal menu.
+    /// VOD: cambio nativo di KSPlayer (select → seek alla posizione corrente).
+    /// Live: il select nativo fa un seek che FFmpeg 6.1 rifiuta sui live (svuota il
+    /// buffer e salta avanti fino a ~30 s) → riapertura pulita allo STESSO ritardo
+    /// dal live con la nuova qualità (come per il timeshift).
+    @MainActor
+    private func selectQuality(bitRate: Int64) {
+        preferredVideoBitrate = bitRate
+        guard resolved?.live != nil else {
+            if let player = coordinator.playerLayer?.player,
+               let track = player.tracks(mediaType: .video).first(where: { $0.bitRate == bitRate })
+            {
+                player.select(track: track)
+            }
+            return
+        }
+        let delay = (timeshift?.isAtLive ?? true) ? nil : timeshift?.delay
+        reopen(liveDelay: delay, videoBitrate: bitRate)
     }
 
     /// ±10 s: sul VOD è un seek; sul live con timeshift è una riapertura con
@@ -351,7 +382,7 @@ struct PlayerScreen: View {
     }
 
     private var transportBar: some View {
-        HStack(spacing: 22) {
+        HStack(spacing: 16) {
             Button {
                 skip(-10)
             } label: {
@@ -374,6 +405,10 @@ struct PlayerScreen: View {
 
             Spacer(minLength: 8)
 
+            QualityMenu(coordinator: coordinator) { bitRate in
+                selectQuality(bitRate: bitRate)
+            }
+
             Button {
                 // Riapre lo stream: per il live riparte dal bordo live,
                 // per il VOD dall'inizio.
@@ -390,11 +425,17 @@ struct PlayerScreen: View {
     }
 
     private func playerView(url: URL, keyHex: String) -> some View {
-        KSVideoPlayerView(coordinator: coordinator, url: url, options: PlayerScreen.makeOptions(keyHex: keyHex), title: "DASH ClearKey")
+        KSVideoPlayerView(
+            coordinator: coordinator,
+            url: url,
+            options: PlayerScreen.makeOptions(keyHex: keyHex, preferredVideoBitrate: preferredVideoBitrate),
+            title: "DASH ClearKey"
+        )
     }
 
-    static func makeOptions(keyHex: String) -> PlaybackOptions {
+    static func makeOptions(keyHex: String, preferredVideoBitrate: Int64?) -> PlaybackOptions {
         let options = PlaybackOptions()
+        options.preferredVideoBitrate = preferredVideoBitrate
         // ═══════════ IL CUORE DELL'APP ═══════════
         // La chiave ClearKey arriva al demuxer DASH di FFmpeg (KSMEPlayer):
         //   MEPlayerItem -> avformat_open_input(url, opts["cenc_decryption_key"])
@@ -406,8 +447,8 @@ struct PlayerScreen: View {
         // (isSecondOpen / pre-buffer: vedi sotto, "Avvio con pre-buffer breve")
         // videoAdaptable: nessun cambio qualità automatico durante la
         //   riproduzione (lo switch di Representation causava gli scatti).
-        // wantedVideo (PlaybackOptions): parte da qualità ≤ 2.5 Mbps,
-        //   preferendo H.264, non più dal 4K dello stream demo.
+        // wantedVideo (PlaybackOptions): qualità scelta nel menu, altrimenti la
+        //   migliore H.264 fino a 1080p.
         // autoSelectEmbedSubtitle: niente sottotitoli embed auto (meno carico).
         //
         // ─── Decoder (v4: elimina il LOOP; il lag/drop residuo era a valle,
@@ -430,8 +471,7 @@ struct PlayerScreen: View {
         //   VideoToolbox di FFmpeg (get_format → AV_PIX_FMT_VIDEOTOOLBOX) quando
         //   disponibile, con fallback software pulito. Niente più loop, fps pieni.
         //   Il crollo a 14 fps della v2 era la selezione traccia (4K/HEVC), non la
-        //   via software in sé: ora wantedVideo cappa a H.264 ≤2.5 Mbps (decode
-        //   leggero, multi-thread via decoderOptions["threads"]="auto").
+        //   via software in sé (con hwaccel VideoToolbox anche 1080p è leggero).
         //
         // ─── Avvio con pre-buffer breve (anti-desync iniziale) ───
         // isSecondOpen=true faceva partire la riproduzione con appena 2 frame
@@ -439,8 +479,7 @@ struct PlayerScreen: View {
         // → video indietro rispetto all'audio fin dall'inizio, drop a raffica.
         // Ora: isSecondOpen=false + preferredForwardBufferDuration=2 → parte
         // dopo ~2 s di A/V bufferizzati (e ribufferizza a 2 s se la rete crolla).
-        // Il delay della v1 era dovuto al 4K; con la traccia ≤2,5 Mbps 2 s
-        // di buffer arrivano in fretta.
+        // Il delay della v1 era dovuto al 4K decodificato in software.
         options.isSecondOpen = false
         options.preferredForwardBufferDuration = 2
         options.videoAdaptable = false
