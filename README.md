@@ -33,6 +33,23 @@ nessun DRM di sistema (FairPlay/EME), ma un player che legge il manifest, scaric
 
 L'app ha campi per **URL MPD, KID e Key** (precariati con uno stream demo pubblico e funzionante), così puoi testare qualsiasi stream.
 
+### Controlli durante la riproduzione
+
+- **Barra sempre visibile** sotto al player: slider di posizione (per tornare indietro/avanti nel VOD), tempo corrente/durata e skip ±10 s.
+- **Pulsante «Ricarica»**: riapre lo stream (`prepareToPlay`) — se la riproduzione si interrompe o il live si ferma, un tap e riparte dal punto giusto (nel live, dal bordo attuale).
+- Per gli stream **live** la barra mostra lo stato `LIVE` invece dello slider.
+
+### Anti-delay / anti-scatti (tuning KSPlayer)
+
+All'avvio lo streaming prima partiva in ritardo e a scatti; le cause erano tre e sono state corrette in `PlaybackOptions`:
+
+| Causa | Fix |
+|---|---|
+| Attesa del buffer iniziale pieno prima di partire | `isSecondOpen = true` → parte con i primi frame decodificati |
+| Cambio qualità automatico (ABR) durante la riproduzione → micro-stalli | `videoAdaptable = false` (la qualità si cambia a mano dal menu ⚙) |
+| Selezione iniziale della qualità massima (4K sul demo!) | override di `wantedVideo` → parte da ≤ 2,5 Mbps |
+| Sottotitoli embedded attivati in automatico (carico extra) | `autoSelectEmbedSubtitle = false` |
+
 ## Struttura del repo
 
 | File | Scopo |
