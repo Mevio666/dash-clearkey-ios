@@ -8,6 +8,30 @@ on:
   workflow_dispatch:
 
 jobs:
+  # In parallelo alla build: riscrittura HLS e riproduzione reale con AVPlayer
+  # di uno stream SAMPLE-AES sintetico (Tests/fixtures).
+  test-hls:
+    name: Test HLS (AVPlayer su macOS)
+    runs-on: macos-15
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Test HLS (riscrittura + AVPlayer)
+        run: |
+          mkdir -p "$RUNNER_TEMP/t"
+          swiftc App/ClearKeyParser.swift App/HLSRewriter.swift Tests/rewriter/main.swift -o "$RUNNER_TEMP/t/rewriter"
+          "$RUNNER_TEMP/t/rewriter"
+          swiftc -parse-as-library App/ClearKeyParser.swift App/HLSRewriter.swift App/HLSProxy.swift \
+            App/HLSPlayerScreen.swift App/LiveDashProxy.swift App/MiniXML.swift \
+            Tests/avplayer/PlaybackTest.swift -o "$RUNNER_TEMP/t/avplayer"
+          python3 Tests/avplayer/server.py 8123 & SERVER=$!
+          trap 'kill $SERVER' EXIT
+          sleep 2
+          "$RUNNER_TEMP/t/avplayer" 8123
+
   build:
     name: IPA non firmata (dispositivo iOS)
     runs-on: macos-15
@@ -22,22 +46,6 @@ jobs:
         run: |
           xcodebuild -version && swift --version
           echo "xcode=$(xcodebuild -version | head -1 | tr ' ' '-')" >> "$GITHUB_OUTPUT"
-
-      # Prima della build (che è lenta): riscrittura HLS e riproduzione reale con
-      # AVPlayer di uno stream SAMPLE-AES sintetico (Tests/fixtures).
-      - name: Test HLS (riscrittura + AVPlayer)
-        timeout-minutes: 8
-        run: |
-          mkdir -p "$RUNNER_TEMP/t"
-          swiftc App/ClearKeyParser.swift App/HLSRewriter.swift Tests/rewriter/main.swift -o "$RUNNER_TEMP/t/rewriter"
-          "$RUNNER_TEMP/t/rewriter"
-          swiftc -parse-as-library App/ClearKeyParser.swift App/HLSRewriter.swift App/HLSProxy.swift \
-            App/HLSPlayerScreen.swift App/LiveDashProxy.swift App/MiniXML.swift \
-            Tests/avplayer/PlaybackTest.swift -o "$RUNNER_TEMP/t/avplayer"
-          python3 Tests/avplayer/server.py 8123 & SERVER=$!
-          trap 'kill $SERVER' EXIT
-          sleep 2
-          "$RUNNER_TEMP/t/avplayer" 8123
 
       # ─── Cache (risparmio minuti macOS) ───
       # Misurato senza cache (run 44533167228): risoluzione SPM 174 s (clone di
