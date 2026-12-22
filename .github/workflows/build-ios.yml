@@ -23,6 +23,22 @@ jobs:
           xcodebuild -version && swift --version
           echo "xcode=$(xcodebuild -version | head -1 | tr ' ' '-')" >> "$GITHUB_OUTPUT"
 
+      # Prima della build (che è lenta): riscrittura HLS e riproduzione reale con
+      # AVPlayer di uno stream SAMPLE-AES sintetico (Tests/fixtures).
+      - name: Test HLS (riscrittura + AVPlayer)
+        timeout-minutes: 8
+        run: |
+          mkdir -p "$RUNNER_TEMP/t"
+          swiftc App/ClearKeyParser.swift App/HLSRewriter.swift Tests/rewriter/main.swift -o "$RUNNER_TEMP/t/rewriter"
+          "$RUNNER_TEMP/t/rewriter"
+          swiftc -parse-as-library App/ClearKeyParser.swift App/HLSRewriter.swift App/HLSProxy.swift \
+            App/HLSPlayerScreen.swift App/LiveDashProxy.swift App/MiniXML.swift \
+            Tests/avplayer/PlaybackTest.swift -o "$RUNNER_TEMP/t/avplayer"
+          python3 Tests/avplayer/server.py 8123 & SERVER=$!
+          trap 'kill $SERVER' EXIT
+          sleep 2
+          "$RUNNER_TEMP/t/avplayer" 8123
+
       # ─── Cache (risparmio minuti macOS) ───
       # Misurato senza cache (run 44533167228): risoluzione SPM 174 s (clone di
       # FFmpegKit ~900 MB) + compilazione 117 s su ~313 s totali.

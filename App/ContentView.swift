@@ -10,47 +10,6 @@ enum DemoStream {
     static let key = "166634C675823C235A4A9446FAD52E4D"
 }
 
-// MARK: - Normalizzazione KID/Key
-// Accetta: hex (32 caratteri), UUID con trattini, hex con duepunti/spazi, base64 o base64url.
-
-enum ClearKeyParser {
-    static func normalize(_ raw: String) -> String? {
-        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !s.isEmpty else { return nil }
-
-        // 1) Prova hex (con eventuali separatori - : e spazi rimossi)
-        let stripped = s
-            .replacingOccurrences(of: "-", with: "")
-            .replacingOccurrences(of: ":", with: "")
-            .replacingOccurrences(of: " ", with: "")
-        if stripped.count == 32, stripped.allSatisfy(\.isHexDigit) {
-            return stripped.uppercased()
-        }
-
-        // 2) Prova base64 / base64url (16 byte -> 32 hex)
-        var b64 = s
-            .replacingOccurrences(of: "-", with: "+")
-            .replacingOccurrences(of: "_", with: "/")
-        while b64.count % 4 != 0 { b64.append("=") }
-        if let data = Data(base64Encoded: b64), data.count == 16 {
-            return data.map { String(format: "%02X", $0) }.joined()
-        }
-        return nil
-    }
-
-    /// Formatta l'hex del KID come UUID (solo per visualizzazione, come nel manifest).
-    static func uuidFormat(_ hex: String) -> String {
-        guard hex.count == 32 else { return hex }
-        var parts: [String] = []
-        parts.append(String(hex.prefix(8)))
-        parts.append(String(hex.dropFirst(8).prefix(4)))
-        parts.append(String(hex.dropFirst(12).prefix(4)))
-        parts.append(String(hex.dropFirst(16).prefix(4)))
-        parts.append(String(hex.dropFirst(20)))
-        return parts.joined(separator: "-").lowercased()
-    }
-}
-
 // MARK: - Richiesta di playback
 
 struct PlayRequest: Identifiable {
@@ -58,6 +17,8 @@ struct PlayRequest: Identifiable {
     let url: URL
     let kidHex: String?
     let keyHex: String
+    /// Presente solo per HLS: si usa AVPlayer invece di KSPlayer.
+    var hls: HLSConfig?
 }
 
 // MARK: - Opzioni di riproduzione "tuned"
@@ -123,25 +84,35 @@ struct ContentView: View {
     @State private var mpdText = DemoStream.mpd
     @State private var kidText = DemoStream.kid
     @State private var keyText = DemoStream.key
+    @State private var extraKeysText = ""
+    @State private var ivText = ""
+    @State private var userAgentText = ""
     @State private var playRequest: PlayRequest?
     @State private var errorMessage: String?
 
     private var kidHex: String? { ClearKeyParser.normalize(kidText) }
     private var keyHex: String? { ClearKeyParser.normalize(keyText) }
 
+    private var isHLS: Bool {
+        let text = mpdText.trimmingCharacters(in: .whitespacesAndNewlines)
+        return URL(string: text)?.path.lowercased().hasSuffix(".m3u8") == true
+    }
+
     var body: some View {
         NavigationStack {
             Form {
                 Section {
-                    TextField("URL del manifest .mpd", text: $mpdText)
+                    TextField("URL del manifest .mpd o .m3u8", text: $mpdText)
                         .keyboardType(.URL)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .font(.system(.body, design: .monospaced))
                 } header: {
-                    Text("Stream MPEG-DASH")
+                    Text(isHLS ? "Stream HLS" : "Stream MPEG-DASH")
                 } footer: {
-                    if let kidHex {
+                    if isHLS {
+                        Text("HLS SAMPLE-AES: riprodotto da AVPlayer, si riscrive solo il manifest.")
+                    } else if let kidHex {
                         Text("Schema: cenc (AES-CTR) o cbcs (AES-CBC). KID nel manifest: \(ClearKeyParser.uuidFormat(kidHex))")
                     } else {
                         Text("Manifest DASH con ContentProtection ClearKey (CENC/CBCS).")
@@ -154,7 +125,23 @@ struct ContentView: View {
                 } header: {
                     Text("ClearKey")
                 } footer: {
-                    Text("La Key viene passata al demuxer DASH di FFmpeg tramite l'opzione cenc_decryption_key: i segmenti MP4 cifrati vengono decifrati al volo (AES-CTR per «cenc», AES-CBC per «cbcs»), come fa Kodi con InputStream Adaptive. Il KID è solo di riferimento/verifica.")
+                    Text(isHLS ? "La Key (16 byte) viene data ad AVPlayer con KEYFORMAT=identity. Il KID deve essere quello del manifest; lascialo vuoto per usare la Key con qualunque KID." : "La Key viene passata al demuxer DASH di FFmpeg tramite l'opzione cenc_decryption_key: i segmenti MP4 cifrati vengono decifrati al volo (AES-CTR per «cenc», AES-CBC per «cbcs»), come fa Kodi con InputStream Adaptive. Il KID è solo di riferimento/verifica.")
+                }
+
+                if isHLS {
+                    Section {
+                        TextField("IV — hex (solo se manca nel manifest)", text: $ivText)
+                        TextField("User-Agent (facoltativo)", text: $userAgentText)
+                        TextField("Altre chiavi, una KID:KEY per riga", text: $extraKeysText, axis: .vertical)
+                            .lineLimit(1 ... 6)
+                    } header: {
+                        Text("Opzioni HLS")
+                    } footer: {
+                        Text("Le altre chiavi servono se il KID cambia durante il live.")
+                    }
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .font(.system(.body, design: .monospaced))
                 }
 
                 Section {
@@ -165,7 +152,7 @@ struct ContentView: View {
                             .frame(maxWidth: .infinity)
                             .font(.headline)
                     }
-                    .disabled(keyHex == nil)
+                    .disabled(keyHex == nil && !isHLS)
 
                     Button(role: .destructive) {
                         mpdText = DemoStream.mpd
@@ -187,7 +174,11 @@ struct ContentView: View {
             }
             .navigationTitle("DASH ClearKey")
             .fullScreenCover(item: $playRequest) { request in
-                PlayerScreen(request: request)
+                if let hls = request.hls {
+                    HLSPlayerScreen(request: request, config: hls)
+                } else {
+                    PlayerScreen(request: request)
+                }
             }
         }
     }
@@ -209,7 +200,11 @@ struct ContentView: View {
               let scheme = url.scheme?.lowercased(),
               scheme == "http" || scheme == "https"
         else {
-            errorMessage = "URL non valido: deve essere un indirizzo http(s) di un manifest .mpd"
+            errorMessage = "URL non valido: deve essere un indirizzo http(s) di un manifest .mpd o .m3u8"
+            return
+        }
+        if isHLS {
+            startHLS(url: url)
             return
         }
         guard let keyHex else {
@@ -218,6 +213,33 @@ struct ContentView: View {
         }
         errorMessage = nil
         playRequest = PlayRequest(url: url, kidHex: kidHex, keyHex: keyHex)
+    }
+
+    private func startHLS(url: URL) {
+        var config = HLSConfig()
+        // Key vuota = stream HLS in chiaro o con chiave già nel manifest.
+        if !keyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           !config.keys.add(kid: kidText, key: keyText)
+        {
+            errorMessage = "KID o Key non validi: servono 32 caratteri hex (o base64 di 16 byte)"
+            return
+        }
+        if let line = config.keys.add(lines: extraKeysText) {
+            errorMessage = "Riga non valida nelle altre chiavi: \(line)"
+            return
+        }
+        let iv = ivText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !iv.isEmpty {
+            guard let hex = ClearKeyParser.normalize(iv.lowercased().hasPrefix("0x") ? String(iv.dropFirst(2)) : iv) else {
+                errorMessage = "IV non valido: servono 32 caratteri hex"
+                return
+            }
+            config.ivOverride = hex
+        }
+        let userAgent = userAgentText.trimmingCharacters(in: .whitespacesAndNewlines)
+        config.userAgent = userAgent.isEmpty ? nil : userAgent
+        errorMessage = nil
+        playRequest = PlayRequest(url: url, kidHex: kidHex, keyHex: keyHex ?? "", hls: config)
     }
 }
 

@@ -48,9 +48,13 @@ enum UpstreamHTTP {
         return URLSession(configuration: configuration)
     }()
 
-    static func get(_ url: URL) async -> (status: Int, data: Data, finalURL: URL) {
+    static func get(_ url: URL, userAgent: String? = nil) async -> (status: Int, data: Data, finalURL: URL) {
+        var request = URLRequest(url: url)
+        if let userAgent {
+            request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        }
         do {
-            let (data, response) = try await session.data(from: url)
+            let (data, response) = try await session.data(for: request)
             let http = response as? HTTPURLResponse
             return (http?.statusCode ?? 0, data, http?.url ?? url)
         } catch {
@@ -157,6 +161,12 @@ final class LocalHTTPServer: @unchecked Sendable {
             throw URLError(.cannotConnectToHost)
         }
         return port
+    }
+
+    /// Smette di ascoltare e libera la porta.
+    func stop() {
+        listener?.cancel()
+        listener = nil
     }
 
     private func accept(_ connection: NWConnection) {
