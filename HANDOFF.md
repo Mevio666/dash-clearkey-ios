@@ -122,6 +122,13 @@ gh run list --workflow=build-ios.yml --limit 5
 3. **Cache SPM in CI** (`actions/cache` chiave su `Package.resolved`) per build più rapide — evitare il clone da ~900 MB a ogni run se le build diventano frequenti.
 4. Facoltativi: firma a pagamento in CI via secrets; supporto multi-key; upgrade a FFmpegKit 9.0.2 con engine custom.
 
+## 8b. HLS SAMPLE-AES con AVPlayer (22/12/2026)
+
+- `App/HLSRewriter.swift` (solo Foundation): riscrittura playlist, KID/IV, `HLSKeyRing`. `App/HLSProxy.swift`: sessione = un server locale per apertura (playlist + chiavi, mai segmenti). `App/HLSPlayerScreen.swift`: AVPlayer + barra. `App/ClearKeyParser.swift`: estratto da ContentView.
+- **Verificato in CI su macOS** con AVPlayer reale (`Tests/avplayer`): fixture segnalate FairPlay, audio in TS e AAC packed, rotazione chiave a metà, User-Agent obbligatorio; con chiavi errate nessuna immagine valida. **Non verificati**: iPhone reale, live reale, fMP4 `cbcs`, contenuto dell'audio (solo presenza della traccia).
+- Tag Low-Latency rimossi: si riproduce come HLS classico.
+- Il decrittatore SAMPLE-AES di FFmpeg sbaglia 3 frame su 300 delle fixture; `sampleaes_ts.cpp` no (AVPlayer non controllato su quei frame) → non usare FFmpeg come riferimento assoluto.
+
 ## 9. Mappa dei file
 
 ```

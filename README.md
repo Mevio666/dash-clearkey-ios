@@ -51,6 +51,26 @@ All'avvio lo streaming prima partiva in ritardo e a scatti; le cause erano tre e
 | Selezione iniziale della qualità massima (4K sul demo!) | override di `wantedVideo`: parte da ≤ 2,5 Mbps **preferendo H.264**, con fallback sicuro se il bitrate non è noto |
 | Sottotitoli embedded attivati in automatico (carico extra) | `autoSelectEmbedSubtitle = false` |
 
+## HLS SAMPLE-AES (AVPlayer, senza engine custom)
+
+Se l'URL finisce in `.m3u8` l'app usa **AVPlayer** e non KSPlayer. AVPlayer sa già decifrare SAMPLE-AES, ma se il manifest dichiara FairPlay chiede una licenza. Un piccolo proxy su `127.0.0.1` riscrive solo la riga della chiave ([Apple TN2454](https://developer.apple.com/library/archive/technotes/tn2454/_index.html)):
+
+```diff
+-#EXT-X-KEY:METHOD=SAMPLE-AES,URI="skd://…keyId=<KID>",KEYFORMAT="com.apple.streamingkeydelivery",…,IV=0x…
++#EXT-X-KEY:METHOD=SAMPLE-AES,URI="http://127.0.0.1:<porta>/<token>/k/<KID>",KEYFORMAT="identity",IV=0x…
+```
+
+I segmenti non passano dal proxy: AVPlayer li scarica dalla CDN.
+
+- **KID**: deve essere quello del manifest; vuoto = usa la Key con qualunque KID.
+- **IV**: solo se manca nel manifest (di solito arriva con la licenza).
+- **Altre chiavi**: una `KID:KEY` per riga, per i live che cambiano chiave.
+- **User-Agent**: vale per manifest e segmenti.
+- Supportati: TS (H.264/AAC), AAC packed, fMP4 `cbcs`. Non supportati: `cenc`/SAMPLE-AES-CTR; AirPlay video disattivato (la TV non raggiunge `127.0.0.1`).
+- Apple consiglia `identity` solo per i test. L'app non ottiene chiavi: usa quelle di contenuti che sei autorizzato a riprodurre.
+
+Test (in CI, job `test-hls`): `Tests/rewriter` e `Tests/avplayer`, sulle fixture sintetiche di `Tests/make_fixtures.py`.
+
 ## Struttura del repo
 
 | File | Scopo |

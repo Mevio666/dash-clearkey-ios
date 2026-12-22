@@ -37,6 +37,12 @@ final class HLSPlayerModel: ObservableObject {
         player.allowsExternalPlayback = false
     }
 
+    func openIfNeeded() async {
+        if openID == 0 {
+            await open()
+        }
+    }
+
     func open() async {
         openID += 1
         let id = openID
@@ -142,18 +148,20 @@ struct HLSPlayerScreen: View {
         }
         .background(Color.black.ignoresSafeArea())
         .preferredColorScheme(.dark)
-        .task { await model.open() }
+        // Niente onDisappear: scatta anche quando AVKit va a schermo intero e
+        // chiuderebbe lo stream. Si chiude solo con ✕ (la cover non ha swipe).
+        .task { await model.openIfNeeded() }
         .onReceive(timer) { _ in
             Task { await model.refresh() }
-        }
-        .onDisappear {
-            Task { await model.close() }
         }
     }
 
     private var bar: some View {
         HStack(spacing: 16) {
-            Button { dismiss() } label: { Image(systemName: "xmark") }
+            Button {
+                Task { await model.close() }
+                dismiss()
+            } label: { Image(systemName: "xmark") }
             Button { model.skip(-10) } label: { Image(systemName: "gobackward.10") }
             Button { model.skip(10) } label: { Image(systemName: "goforward.10") }
             Spacer(minLength: 4)
