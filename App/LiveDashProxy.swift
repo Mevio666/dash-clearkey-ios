@@ -48,7 +48,7 @@ enum UpstreamHTTP {
         return URLSession(configuration: configuration)
     }()
 
-    static func get(_ url: URL, userAgent: String? = nil) async -> (status: Int, data: Data, finalURL: URL) {
+    static func get(_ url: URL, userAgent: String? = nil) async -> (status: Int, data: Data, finalURL: URL, http: HTTPURLResponse?) {
         var request = URLRequest(url: url)
         if let userAgent {
             request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
@@ -56,9 +56,9 @@ enum UpstreamHTTP {
         do {
             let (data, response) = try await session.data(for: request)
             let http = response as? HTTPURLResponse
-            return (http?.statusCode ?? 0, data, http?.url ?? url)
+            return (http?.statusCode ?? 0, data, http?.url ?? url, http)
         } catch {
-            return (0, Data(), url)
+            return (0, Data(), url, nil)
         }
     }
 }
@@ -74,6 +74,7 @@ struct ProxyResponse: Sendable {
     var status: Int
     var contentType: String
     var body: Data
+    var headers: [(name: String, value: String)] = []
 
     static func text(_ status: Int, _ message: String) -> ProxyResponse {
         ProxyResponse(status: status, contentType: "text/plain; charset=utf-8", body: Data(message.utf8))
@@ -229,6 +230,9 @@ final class LocalHTTPServer: @unchecked Sendable {
         head += "Content-Type: \(response.contentType)\r\n"
         head += "Content-Length: \(response.body.count)\r\n"
         head += "Cache-Control: no-cache\r\n"
+        for header in response.headers {
+            head += "\(header.name): \(header.value)\r\n"
+        }
         head += "Connection: close\r\n\r\n"
         var data = Data(head.utf8)
         if request.method != "HEAD" {
@@ -248,6 +252,30 @@ final class LocalHTTPServer: @unchecked Sendable {
         case 502: return "Bad Gateway"
         default: return "Status"
         }
+    }
+}
+
+// MARK: - Manifest originale
+
+/// MPD scaricato una volta sola per decidere come aprirlo (live, VOD o diretto).
+struct UpstreamManifest {
+    let document: XElement
+    let finalURL: URL
+    let acceptsRanges: Bool
+    let cookies: [HTTPCookie]
+
+    static func fetch(_ url: URL) async -> UpstreamManifest? {
+        let response = await UpstreamHTTP.get(url)
+        guard response.status == 200, let document = XElement.parse(response.data), document.localName == "MPD" else {
+            return nil
+        }
+        let fields = response.http?.allHeaderFields as? [String: String] ?? [:]
+        return UpstreamManifest(
+            document: document,
+            finalURL: response.finalURL,
+            acceptsRanges: response.http?.value(forHTTPHeaderField: "Accept-Ranges")?.lowercased().hasPrefix("bytes") == true,
+            cookies: HTTPCookie.cookies(withResponseHeaderFields: fields, for: response.finalURL)
+        )
     }
 }
 
@@ -620,14 +648,11 @@ actor LiveDashSession {
     }
 
     /// Crea la sessione solo per MPD dinamici con SegmentTimeline; altrimenti nil
-    /// (il player apre l'URL originale direttamente, come prima).
-    static func create(upstream: URL) async -> LiveDashSession? {
-        let response = await UpstreamHTTP.get(upstream)
-        guard response.status == 200,
-              let document = XElement.parse(response.data),
-              document.localName == "MPD",
-              document.attr("type")?.lowercased() == "dynamic",
-              let layout = MPDLayout.make(from: document, mpdURL: response.finalURL)
+    /// (VOD: vedi StaticDashServer; per il resto il player apre l'URL originale).
+    static func create(upstream: URL, manifest: UpstreamManifest) -> LiveDashSession? {
+        let document = manifest.document
+        guard document.attr("type")?.lowercased() == "dynamic",
+              let layout = MPDLayout.make(from: document, mpdURL: manifest.finalURL)
         else {
             return nil
         }

@@ -19,13 +19,16 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Test HLS (riscrittura + AVPlayer)
+      - name: Test riscrittura (HLS, DASH VOD) + AVPlayer
         run: |
           mkdir -p "$RUNNER_TEMP/t"
           swiftc App/ClearKeyParser.swift App/HLSRewriter.swift Tests/rewriter/main.swift -o "$RUNNER_TEMP/t/rewriter"
           "$RUNNER_TEMP/t/rewriter"
+          swiftc App/MiniXML.swift App/StaticDashRewriter.swift Tests/staticdash/main.swift -o "$RUNNER_TEMP/t/staticdash"
+          "$RUNNER_TEMP/t/staticdash"
           swiftc -parse-as-library App/ClearKeyParser.swift App/HLSRewriter.swift App/HLSProxy.swift \
             App/HLSPlayerScreen.swift App/LiveDashProxy.swift App/MiniXML.swift \
+            App/StaticDashRewriter.swift App/StaticDashServer.swift \
             Tests/avplayer/PlaybackTest.swift -o "$RUNNER_TEMP/t/avplayer"
           python3 Tests/avplayer/server.py 8123 & SERVER=$!
           trap 'kill $SERVER' EXIT

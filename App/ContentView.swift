@@ -247,17 +247,28 @@ struct ContentView: View {
 
 /// Per i manifest LIVE con SegmentTimeline il player non apre l'URL originale ma
 /// il proxy locale (LiveDashProxy.swift), che aggira i bug live di FFmpeg 6.1 e
-/// rende possibile il timeshift. Per tutto il resto (VOD, ecc.) URL diretto.
+/// rende possibile il timeshift. I VOD che FFmpeg non aprirebbe (sottotitoli WebVTT)
+/// o che risulterebbero "Live Streaming" (CDN senza richieste Range) passano da
+/// StaticDashServer, che riscrive solo il manifest. Per tutto il resto URL diretto.
 struct ResolvedStream {
     let playURL: URL
-    let live: LiveStreamHandle?
+    var live: LiveStreamHandle?
+    var vod: StaticDashServer?
 
     static func resolve(_ url: URL) async -> ResolvedStream {
-        guard let session = await LiveDashSession.create(upstream: url) else {
-            return ResolvedStream(playURL: url, live: nil)
+        guard let manifest = await UpstreamManifest.fetch(url) else {
+            return ResolvedStream(playURL: url)
         }
-        guard let handle = try? await LiveDashProxy.shared.register(session) else {
-            return ResolvedStream(playURL: url, live: nil)
+        if let vod = StaticDashServer(manifest) {
+            guard let playURL = try? await vod.open() else {
+                return ResolvedStream(playURL: url)
+            }
+            return ResolvedStream(playURL: playURL, vod: vod)
+        }
+        guard let session = LiveDashSession.create(upstream: url, manifest: manifest),
+              let handle = try? await LiveDashProxy.shared.register(session)
+        else {
+            return ResolvedStream(playURL: url)
         }
         return ResolvedStream(playURL: handle.manifestURL(generation: handle.initialGeneration), live: handle)
     }
@@ -337,6 +348,11 @@ struct PlayerScreen: View {
                     await LiveDashProxy.shared.unregister(token: live.token)
                 }
             }
+            if let vod = resolved?.vod {
+                Task {
+                    await vod.close()
+                }
+            }
         }
     }
 
@@ -351,6 +367,15 @@ struct PlayerScreen: View {
             return
         }
         let options = PlayerScreen.makeOptions(keyHex: request.keyHex, preferredVideoBitrate: videoBitrate ?? preferredVideoBitrate)
+        if let vod = resolved?.vod {
+            Task { @MainActor in
+                let url = (try? await vod.open()) ?? request.url
+                layer.stop()
+                layer.player.replace(url: url, options: options)
+                layer.play()
+            }
+            return
+        }
         guard let live = resolved?.live else {
             layer.stop()
             layer.player.replace(url: layer.url, options: options)
