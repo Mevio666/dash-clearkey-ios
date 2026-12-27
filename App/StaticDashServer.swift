@@ -19,8 +19,11 @@ actor StaticDashServer {
             return nil
         }
         manifest = StaticDashRewriter.rewrite(document, mpdURL: upstream.finalURL)
-        headers = [(name: "Accept-Ranges", value: "bytes")] + upstream.cookies.map {
-            (name: "Set-Cookie", value: "\($0.name)=\($0.value); path=\($0.path); domain=\($0.domain)")
+        // FFmpeg confronta il dominio alla lettera (niente punto iniziale) con "host[:porta]".
+        let port = upstream.finalURL.port.map { ":\($0)" } ?? ""
+        headers = [(name: "Accept-Ranges", value: "bytes")] + upstream.cookies.map { cookie in
+            let domain = cookie.domain.drop { $0 == "." } + port
+            return (name: "Set-Cookie", value: "\(cookie.name)=\(cookie.value); path=\(cookie.path); domain=\(domain)")
         }
     }
 
